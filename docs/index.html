@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Anki Lite</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#1e293b">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Anki Lite">
+  <link rel="manifest" href="manifest.json">
+  <link rel="apple-touch-icon" href="icon-192.png">
+  <link rel="stylesheet" href="style.css">
+  <style id="model-css"></style>
+  <script>
+    window.MathJax = {
+      tex: { inlineMath: [["\\(", "\\)"]], displayMath: [["\\[", "\\]"]] },
+      startup: { typeset: false }
+    };
+  </script>
+  <!-- SVG-Ausgabe: braucht keine Schriftdateien, funktioniert dadurch komplett offline -->
+  <script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body>
+  <!-- Entsperren -->
+  <div id="lock" class="lock" hidden>
+    <form id="lock-form" class="lock-box" autocomplete="on">
+      <img src="icon-192.png" alt="" class="lock-icon">
+      <h1>Anki Lite</h1>
+      <p class="muted">Gib dein Master-Passwort ein, um deine Karten zu entschlüsseln.</p>
+      <input type="text" name="username" value="anki-lite" autocomplete="username" hidden>
+      <input type="password" id="lock-pw" name="password" autocomplete="current-password"
+             placeholder="Master-Passwort" required>
+      <button type="submit" id="lock-btn" class="primary">Entsperren</button>
+      <p id="lock-msg" class="lock-msg"></p>
+    </form>
+  </div>
+
+  <header>
+    <button id="btn-back" class="icon back" aria-label="Zurück zur Übersicht" hidden>‹</button>
+    <h1 id="title" class="title">Anki Lite</h1>
+    <div class="counts" id="counts" hidden>
+      <span class="c-new" id="c-new">0</span>
+      <span class="c-due" id="c-due">0</span>
+    </div>
+    <span id="offline" class="offline" hidden>offline</span>
+    <button id="btn-draw" class="icon" aria-label="Zeichenmodus" hidden>✏️</button>
+    <button id="btn-settings" class="icon" aria-label="Einstellungen">⚙︎</button>
+  </header>
+
+  <!-- Hauptseite: alle Decks -->
+  <section id="home" class="home" hidden>
+    <div class="summary" id="summary"></div>
+    <div id="deck-list" class="deck-list"></div>
+    <p class="muted center" id="home-info"></p>
+  </section>
+
+  <!-- Lernen -->
+  <div class="stage" id="stage" hidden>
+    <main id="main">
+      <div id="card-wrap" class="card-wrap">
+        <div id="card" class="card"></div>
+      </div>
+      <div id="done" class="done" hidden>
+        <div class="done-emoji">🎉</div>
+        <h2>Fertig für heute!</h2>
+        <p id="done-text"></p>
+        <button id="btn-done-back" class="primary">Zurück zur Übersicht</button>
+      </div>
+    </main>
+    <canvas id="pad" class="pad" hidden></canvas>
+    <div id="pad-tools" class="pad-tools" hidden>
+      <button data-tool="pen" class="active" aria-label="Stift">✒️</button>
+      <button data-tool="eraser" aria-label="Radierer">🧽</button>
+      <button id="pad-undo" aria-label="Strich zurück">↶</button>
+      <button id="pad-clear" aria-label="Alles löschen">🗑</button>
+    </div>
+  </div>
+
+  <footer id="footer" hidden>
+    <button id="btn-show" class="show">Antwort zeigen</button>
+    <div id="answer-btns" class="answer-btns" hidden>
+      <button data-r="1" class="again"><small id="p1"></small>Nochmal</button>
+      <button data-r="2" class="hard"><small id="p2"></small>Schwer</button>
+      <button data-r="3" class="good"><small id="p3"></small>Gut</button>
+      <button data-r="4" class="easy"><small id="p4"></small>Einfach</button>
+    </div>
+  </footer>
+
+  <dialog id="settings">
+    <form method="dialog">
+      <h3>Einstellungen</h3>
+      <label>Neue Karten pro Tag
+        <input type="number" id="new-per-day" min="0" max="999">
+      </label>
+      <p class="muted" id="sync-info"></p>
+      <div class="row">
+        <button type="button" id="btn-reload">Karten neu laden</button>
+        <button type="button" id="btn-undo">Letzte Antwort rückgängig</button>
+      </div>
+      <div class="row">
+        <button type="button" id="btn-export">Lernstand sichern</button>
+        <button type="button" id="btn-import">Lernstand laden</button>
+        <input type="file" id="file-import" accept=".json" hidden>
+      </div>
+      <div class="row">
+        <button type="button" id="btn-lock" class="danger">Gerät sperren (Passwort vergessen)</button>
+      </div>
+      <button value="close" class="primary">Schließen</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
