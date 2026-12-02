@@ -19,6 +19,8 @@ const KEY_SENT = "ankiLite.sent.v1";         // hochgeladen, aber noch nicht in 
 const KEY_NOTES = "ankiLite.notes.v1";       // am Gerät erstellte Karten, die noch hochgeladen werden müssen
 const KEY_GEMINI = "ankiLite.gemini.v1";
 const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+// Ausweich-Modelle, falls das gewählte Modell überlastet ist oder nicht existiert
+const GEMINI_FALLBACKS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"];
 const KEY_DEVICE = "ankiLite.device.v1";
 const KEY_GH = "ankiLite.github.v1";
 const KEY_LASTUP = "ankiLite.lastUpload.v1";
@@ -1110,7 +1112,7 @@ async function checkWithGemini() {
   const btn = $("btn-check");
   btn.disabled = true;
   btn.textContent = "🤖 Prüfe …";
-  const callGemini = async (withThinkingCfg) => {
+  const callGemini = async (model, withThinkingCfg) => {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 40000);
     const generationConfig = {
@@ -1129,7 +1131,7 @@ async function checkWithGemini() {
     // Kurz nachdenken reicht – sonst dauert es so lange, dass Safari abbricht ("Load failed")
     if (withThinkingCfg) generationConfig.thinkingConfig = { thinkingLevel: "low" };
     try {
-      return await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm.model)}:generateContent`, {
+      return await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
         method: "POST",
         signal: ctrl.signal,
         headers: { "Content-Type": "application/json", "x-goog-api-key": gm.key },
@@ -1143,12 +1145,24 @@ async function checkWithGemini() {
     }
   };
 
-  try {
-    let res = await callGemini(true);
-    if (res.status === 400) {
+  const tryModel = async (model) => {
+    let r = await callGemini(model, true);
+    if (r.status === 400) {
       // ältere Modelle kennen thinkingLevel nicht → ohne diese Einstellung nochmal
-      const txt = await res.clone().text();
-      if (/thinking/i.test(txt)) res = await callGemini(false);
+      const txt = await r.clone().text();
+      if (/thinking/i.test(txt)) r = await callGemini(model, false);
+    }
+    return r;
+  };
+
+  try {
+    // Erst das gewählte Modell; bei Überlastung (503/500/429) oder "gibt's nicht" (404) das nächste
+    const models = [gm.model, ...GEMINI_FALLBACKS.filter((m) => m !== gm.model)];
+    let res;
+    for (let i = 0; i < models.length; i++) {
+      res = await tryModel(models[i]);
+      if (![404, 429, 500, 503].includes(res.status)) break;
+      if (i < models.length - 1) btn.textContent = "🤖 Ausweichen …";
     }
     if (!res.ok) {
       let msg = "Gemini-Fehler " + res.status;
