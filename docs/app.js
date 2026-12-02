@@ -1110,27 +1110,46 @@ async function checkWithGemini() {
   const btn = $("btn-check");
   btn.disabled = true;
   btn.textContent = "🤖 Prüfe …";
-  try {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm.model)}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": gm.key },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: "OBJECT",
-            properties: {
-              verdict: { type: "STRING", enum: ["richtig", "teilweise", "falsch"] },
-              erkannt: { type: "STRING" },
-              feedback: { type: "STRING" },
-            },
-            required: ["verdict", "erkannt", "feedback"],
-          },
+  const callGemini = async (withThinkingCfg) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 40000);
+    const generationConfig = {
+      temperature: 0,
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: "OBJECT",
+        properties: {
+          verdict: { type: "STRING", enum: ["richtig", "teilweise", "falsch"] },
+          erkannt: { type: "STRING" },
+          feedback: { type: "STRING" },
         },
-      }),
-    });
+        required: ["verdict", "erkannt", "feedback"],
+      },
+    };
+    // Kurz nachdenken reicht – sonst dauert es so lange, dass Safari abbricht ("Load failed")
+    if (withThinkingCfg) generationConfig.thinkingConfig = { thinkingLevel: "low" };
+    try {
+      return await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm.model)}:generateContent`, {
+        method: "POST",
+        signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", "x-goog-api-key": gm.key },
+        body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig }),
+      });
+    } catch (e) {
+      if (e.name === "AbortError") throw new Error("Gemini antwortet zu langsam – nochmal versuchen oder in ⚙︎ ein schnelleres Modell (z. B. gemini-3.5-flash-lite) eintragen");
+      throw new Error("Keine Verbindung zu Gemini (" + e.message + ")");
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  try {
+    let res = await callGemini(true);
+    if (res.status === 400) {
+      // ältere Modelle kennen thinkingLevel nicht → ohne diese Einstellung nochmal
+      const txt = await res.clone().text();
+      if (/thinking/i.test(txt)) res = await callGemini(false);
+    }
     if (!res.ok) {
       let msg = "Gemini-Fehler " + res.status;
       try { const j = await res.json(); if (j.error && j.error.message) msg += ": " + j.error.message; } catch {}
