@@ -33,7 +33,7 @@ let data = { decks: [], css: {}, cards: [], exportedAt: 0 };
 let envelope = null;               // verschlüsselte data.json, wie vom Server geladen
 let cryptoKey = null;              // AES-Schlüssel (nur im Speicher)
 let state = load(KEY_STATE, {});
-let settings = Object.assign({ newPerDay: 20, deck: "__all__", draw: false, accent: "#7c6cff", darkCards: true, anims: true }, load(KEY_SETTINGS, {}));
+let settings = Object.assign({ newPerDay: 20, revPerDay: 50, deck: "__all__", draw: false, accent: "#7c6cff", darkCards: true, anims: true }, load(KEY_SETTINGS, {}));
 let view = "home";
 let current = null;
 let showingAnswer = false;
@@ -102,25 +102,79 @@ function dayKey() {
 /* Neue Karten heute in einem Deck (wie in Anki: Limit gilt pro Deck).
  * = was Anki am Mac heute schon eingeführt hat
  * + was hier gelernt wurde und noch nicht in Anki angekommen ist (sonst zählt es doppelt). */
-function newToday(deck) {
-  const nc = load(KEY_NEWCOUNT, {});
+const KEY_REVCOUNT = "ankiLite.revCount.v1";      // Wiederholungen heute, pro Deck
+
+/* Zähler für heute (neue Karten bzw. Wiederholungen) in einem Deck – wie in Anki pro Deck.
+ * = was Anki am Mac heute schon gemacht hat
+ * + was hier gelernt wurde und noch nicht in Anki angekommen ist (sonst zählt es doppelt). */
+function countToday(key, ankiCounts, deck) {
+  const nc = load(key, {});
   const items = nc.day === dayKey() ? (nc.items || []) : [];
   const open = new Set(load(KEY_PENDING, []).concat(load(KEY_SENT, [])).map((r) => r.rid));
   const local = items.filter((i) => i.deck === deck && (open.has(i.rid) || !ghConfig().token)).length;
-  const anki = data.introDay === dayKey() ? (data.introduced || {})[deck] || 0 : 0;
+  const anki = data.introDay === dayKey() ? (ankiCounts || {})[deck] || 0 : 0;
   return anki + local;
 }
-function addNewToday(deck, rid) {
-  const nc = load(KEY_NEWCOUNT, {});
+function addToday(key, deck, rid) {
+  const nc = load(key, {});
   const items = nc.day === dayKey() ? (nc.items || []) : [];
   items.push({ deck, rid });
-  save(KEY_NEWCOUNT, { day: dayKey(), items });
+  save(key, { day: dayKey(), items });
 }
-function removeNewToday(rid) {
-  const nc = load(KEY_NEWCOUNT, {});
-  if (nc.items) save(KEY_NEWCOUNT, { day: nc.day, items: nc.items.filter((i) => i.rid !== rid) });
+function removeToday(rid) {
+  for (const key of [KEY_NEWCOUNT, KEY_REVCOUNT]) {
+    const nc = load(key, {});
+    if (nc.items) save(key, { day: nc.day, items: nc.items.filter((i) => i.rid !== rid) });
+  }
 }
-const newLeftIn = (deck) => Math.max(0, settings.newPerDay - newToday(deck));
+const newToday = (deck) => countToday(KEY_NEWCOUNT, data.introduced, deck);
+const revToday = (deck) => countToday(KEY_REVCOUNT, data.reviewedToday, deck);
+const revLeftIn = (deck) => Math.max(0, limitsFor(deck).revPerDay - revToday(deck));
+
+/* ---------- Tageslimits: kommen aus den Anki-Deck-Optionen (Voreinstellungen) ----------
+ * In der App geänderte Limits gelten sofort hier und werden an den Mac geschickt,
+ * der sie in der Anki-Voreinstellung speichert. Bis das bestätigt ist, gilt der Wert aus der App. */
+const KEY_LIMIT_OV = "ankiLite.limitOverrides.v1";
+const KEY_LIMIT_PENDING = "ankiLite.limitPending.v1";
+function limitsFor(deck) {
+  const cfgId = data.deckConf && data.deckConf[deck];
+  const ov = cfgId && load(KEY_LIMIT_OV, {})[cfgId];
+  if (ov) return { newPerDay: ov.new, revPerDay: ov.rev };
+  const base = cfgId && data.deckConfigs && data.deckConfigs[cfgId];
+  if (base) return { newPerDay: base.new, revPerDay: base.rev };
+  return { newPerDay: settings.newPerDay, revPerDay: settings.revPerDay ?? 50 };
+}
+function setLimits(cfgId, nw, rv) {
+  const deck = Object.keys(data.deckConf || {}).find((d) => data.deckConf[d] === cfgId);
+  const entry = { lid: newId(), cfg: cfgId, deck, new: nw, rev: rv, ts: Date.now() };
+  const ov = load(KEY_LIMIT_OV, {});
+  ov[cfgId] = entry;
+  save(KEY_LIMIT_OV, ov);
+  save(KEY_LIMIT_PENDING, load(KEY_LIMIT_PENDING, []).filter((l) => l.cfg !== cfgId).concat([entry]));
+  scheduleUpload(3000);
+  refreshView();
+  toast(ghConfig().token ? "Gespeichert – wird an Anki am Mac geschickt" : "Gilt nur auf diesem Gerät (für den Mac GitHub-Token eintragen)");
+}
+function renderLimits() {
+  const cfgs = data.deckConfigs || {};
+  const ids = Object.keys(cfgs);
+  $("global-limits").hidden = ids.length > 0;
+  $("limits-hint").textContent = ids.length
+    ? "Kommt aus den Deck-Optionen in Anki am Mac. Änderungen hier gelten für alle Decks mit dieser Voreinstellung und landen auch in Anki."
+    : "";
+  const ov = load(KEY_LIMIT_OV, {});
+  $("limits-list").innerHTML = ids.map((id) => {
+    const decks = Object.keys(data.deckConf).filter((d) => data.deckConf[d] === id);
+    const tops = [...new Set(decks.map((d) => d.split("::")[0]))];
+    const lim = ov[id] ? { new: ov[id].new, rev: ov[id].rev } : cfgs[id];
+    return `<div class="limit-row${ov[id] ? " pending" : ""}" data-cfg="${escapeAttr(id)}">
+      <div class="lname">${escapeHtml(cfgs[id].name)}<span class="ldecks">${escapeHtml(tops.join(", "))}</span></div>
+      <label>Neu<input type="number" min="0" max="9999" data-k="new" value="${lim.new}"></label>
+      <label>Wiederh.<input type="number" min="0" max="99999" data-k="rev" value="${lim.rev}"></label>
+    </div>`;
+  }).join("");
+}
+const newLeftIn = (deck) => Math.max(0, limitsFor(deck).newPerDay - newToday(deck));
 
 /* ---------- Statistik (gelernte Karten pro Tag auf diesem Gerät) ---------- */
 const KEY_STATS = "ankiLite.stats.v1";
@@ -230,6 +284,13 @@ function reconcile() {
   sent = sent.filter((r) => r.ts > appliedTs);       // in Anki angekommen → bestätigt
   if (sent.length !== before) save(KEY_SENT, sent);
   const busy = new Set([...load(KEY_PENDING, []), ...sent].map((r) => r.cardId));
+  // Limit-Änderungen, die Anki am Mac schon gespeichert hat, gelten jetzt über die Daten vom Mac
+  const ovs = load(KEY_LIMIT_OV, {});
+  let ovChanged = false;
+  for (const [id, o] of Object.entries(ovs)) {
+    if (o.ts <= appliedTs && !load(KEY_LIMIT_PENDING, []).some((l) => l.lid === o.lid)) { delete ovs[id]; ovChanged = true; }
+  }
+  if (ovChanged) save(KEY_LIMIT_OV, ovs);
   const base = data.exportedAt || Date.now();
 
   for (const c of data.cards) {
@@ -259,25 +320,28 @@ const shortName = (deck) => deck === "__all__" ? "Alle Decks" : deck.split("::")
 function deckStats() {
   const now = Date.now();
   const stats = { __all__: { due: 0, fresh: 0, total: 0 } };
-  const freshByDeck = {};
+  const per = {};                                  // je (Unter-)Deck: neu / fällige Wiederholungen / fällige Lernkarten
   for (const c of data.cards) {
     const s = state[c.id];
     const parts = c.deck.split("::");
-    const names = ["__all__"];
-    for (let i = 1; i <= parts.length; i++) names.push(parts.slice(0, i).join("::"));
-    for (const n of names) {
-      const st = stats[n] || (stats[n] = { due: 0, fresh: 0, total: 0 });
-      st.total++;
-      if (!s) st.fresh++;
-      else if (s.due <= now) st.due++;
+    for (let i = 1; i <= parts.length; i++) {
+      const n = parts.slice(0, i).join("::");
+      if (!stats[n]) stats[n] = { due: 0, fresh: 0, total: 0 };
+      stats[n].total++;
     }
-    if (!s) freshByDeck[c.deck] = (freshByDeck[c.deck] || 0) + 1;
+    stats.__all__.total++;
+    const d = per[c.deck] || (per[c.deck] = { fresh: 0, rev: 0, learn: 0 });
+    if (!s) d.fresh++;
+    else if (s.due <= now) { if (s.ivl >= 1) d.rev++; else d.learn++; }
   }
-  // Pro Deck begrenzen, dann zu den Oberdecks aufsummieren
-  for (const st of Object.values(stats)) st.newShown = 0;
-  for (const [deck, fresh] of Object.entries(freshByDeck)) {
-    const shown = Math.min(fresh, newLeftIn(deck));
-    for (const n of Object.keys(stats)) if (deckMatches(deck, n)) stats[n].newShown += shown;
+  // Pro Deck begrenzen (wie in Anki), dann zu den Oberdecks aufsummieren
+  for (const st of Object.values(stats)) { st.newShown = 0; st.due = 0; }
+  for (const [deck, d] of Object.entries(per)) {
+    const newShown = Math.min(d.fresh, newLeftIn(deck));
+    const dueShown = d.learn + Math.min(d.rev, revLeftIn(deck));
+    for (const n of Object.keys(stats)) {
+      if (deckMatches(deck, n)) { stats[n].newShown += newShown; stats[n].due += dueShown; stats[n].fresh += d.fresh; }
+    }
   }
   return stats;
 }
@@ -287,6 +351,7 @@ function computeQueue() {
   let due = null, ahead = null, firstNew = null;
   let dueCount = 0, newCount = 0, nextLater = Infinity;
   const left = {};                                   // verbleibende neue Karten je Deck
+  const revDue = {};                                 // fällige Wiederholungen je Deck (werden unten begrenzt)
   for (const c of data.cards) {
     if (!deckMatches(c.deck, settings.deck)) continue;
     const s = state[c.id];
@@ -296,12 +361,20 @@ function computeQueue() {
       continue;
     }
     if (s.due <= now) {
-      dueCount++;
+      if (s.ivl >= 1) { (revDue[c.deck] || (revDue[c.deck] = [])).push(c); continue; }
+      dueCount++;                                    // Lernkarten sind nicht begrenzt (wie in Anki)
       if (!due || s.due < state[due.id].due) due = c;
     } else {
       if (s.due < nextLater) nextLater = s.due;
       if (s.ivl < 1 && s.due <= now + LEARN_AHEAD && (!ahead || s.due < state[ahead.id].due)) ahead = c;
     }
+  }
+  // Wiederholungen: die am längsten fälligen zuerst, höchstens so viele wie das Tageslimit erlaubt
+  for (const [deck, list] of Object.entries(revDue)) {
+    list.sort((a, b) => state[a.id].due - state[b.id].due);
+    const allowed = list.slice(0, revLeftIn(deck));
+    dueCount += allowed.length;
+    for (const c of allowed) if (!due || state[c.id].due < state[due.id].due) due = c;
   }
   const next = due || firstNew || ahead;
   return { next, dueCount, newCount, nextLater };
@@ -480,7 +553,8 @@ function answer(rating) {
   scheduleUpload();
   undoStack.push({ id: current.id, deck: current.deck, prev, wasNew: !prev, rid: rev.rid });
   if (undoStack.length > 50) undoStack.shift();
-  if (!prev) addNewToday(current.deck, rev.rid);
+  if (!prev) addToday(KEY_NEWCOUNT, current.deck, rev.rid);
+  else if (prev.ivl >= 1) addToday(KEY_REVCOUNT, current.deck, rev.rid);   // Wiederholung (keine Lernstufe)
   state[current.id] = schedule(prev, rating);
   save(KEY_STATE, state);
   bumpStats(1);
@@ -492,7 +566,7 @@ function undo() {
   const u = undoStack.pop();
   if (!u) { toast("Nichts zum Rückgängigmachen"); return; }
   if (u.prev) state[u.id] = u.prev; else delete state[u.id];
-  if (u.wasNew) removeNewToday(u.rid);
+  removeToday(u.rid);
   bumpStats(-1);
   const pending = load(KEY_PENDING, []);
   const i = pending.findIndex((r) => r.rid === u.rid);
@@ -899,7 +973,8 @@ async function uploadReviews(manual = false) {
   const notesAll = load(KEY_NOTES, []);
   if (uploading) return;
   if (!gh.token || !gh.repo) { if (manual) toast("Erst GitHub-Token speichern"); updateSyncStatus(); return; }
-  if (!pending.length && !notesAll.length) { if (manual) toast("Nichts hochzuladen"); updateSyncStatus(); return; }
+  const limitsAll = load(KEY_LIMIT_PENDING, []);
+  if (!pending.length && !notesAll.length && !limitsAll.length) { if (manual) toast("Nichts hochzuladen"); updateSyncStatus(); return; }
   if (!cryptoKey || !navigator.onLine) { if (manual) toast("Offline – wird später hochgeladen"); return; }
 
   uploading = true;
@@ -907,7 +982,7 @@ async function uploadReviews(manual = false) {
   const noteBatch = notesAll.slice(0, 5);          // Zeichnungen machen Dateien größer → max. 5 pro Upload
   try {
     const iv = crypto.getRandomValues(new Uint8Array(12));
-    const plain = new TextEncoder().encode(JSON.stringify({ device: deviceId(), reviews: batch, notes: noteBatch }));
+    const plain = new TextEncoder().encode(JSON.stringify({ device: deviceId(), reviews: batch, notes: noteBatch, limits: limitsAll }));
     const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plain));
     const envelope = JSON.stringify({ v: 1, iv: b64e(iv), ct: b64eBig(ct) });
     const path = `inbox/${deviceId()}-${Date.now()}.json`;
@@ -926,6 +1001,8 @@ async function uploadReviews(manual = false) {
         : "GitHub-Fehler " + res.status;
       throw new Error(hint);
     }
+    const limIds = new Set(limitsAll.map((l) => l.lid));
+    save(KEY_LIMIT_PENDING, load(KEY_LIMIT_PENDING, []).filter((l) => !limIds.has(l.lid)));
     const noteIds = new Set(noteBatch.map((n) => n.nid));
     save(KEY_NOTES, load(KEY_NOTES, []).filter((n) => !noteIds.has(n.nid)));
     const sentIds = new Set(batch.map((r) => r.rid));
@@ -940,7 +1017,7 @@ async function uploadReviews(manual = false) {
   } finally {
     uploading = false;
     updateSyncStatus();
-    if ((load(KEY_PENDING, []).length || load(KEY_NOTES, []).length) && !load(KEY_LASTUP, {}).error) scheduleUpload(5000);
+    if ((load(KEY_PENDING, []).length || load(KEY_NOTES, []).length || load(KEY_LIMIT_PENDING, []).length) && !load(KEY_LASTUP, {}).error) scheduleUpload(5000);
   }
 }
 function b64eBig(u8) {
@@ -1341,6 +1418,8 @@ document.querySelectorAll("#answer-btns button").forEach((b) =>
 
 $("btn-settings").addEventListener("click", () => {
   $("new-per-day").value = settings.newPerDay;
+  $("rev-per-day").value = settings.revPerDay ?? 50;
+  renderLimits();
   $("accent-custom").value = settings.accent || "#7c6cff";
   $("dark-cards").checked = settings.darkCards !== false;
   $("anims").checked = settings.anims !== false;
@@ -1357,6 +1436,19 @@ $("btn-settings").addEventListener("click", () => {
 });
 $("new-per-day").addEventListener("change", (e) => {
   settings.newPerDay = Math.max(0, Math.min(999, parseInt(e.target.value, 10) || 0));
+  save(KEY_SETTINGS, settings);
+  refreshView();
+});
+$("limits-list").addEventListener("change", (e) => {
+  const row = e.target.closest(".limit-row");
+  if (!row) return;
+  const nw = Math.max(0, parseInt(row.querySelector('[data-k="new"]').value, 10) || 0);
+  const rv = Math.max(0, parseInt(row.querySelector('[data-k="rev"]').value, 10) || 0);
+  setLimits(row.dataset.cfg, nw, rv);
+  renderLimits();
+});
+$("rev-per-day").addEventListener("change", (e) => {
+  settings.revPerDay = Math.max(0, Math.min(9999, parseInt(e.target.value, 10) || 0));
   save(KEY_SETTINGS, settings);
   refreshView();
 });

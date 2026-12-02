@@ -138,9 +138,17 @@
   <dialog id="settings">
     <form method="dialog">
       <h3>Einstellungen</h3>
-      <label>Neue Karten pro Tag (je Deck)
-        <input type="number" id="new-per-day" min="0" max="999">
-      </label>
+      <h4>Tageslimits</h4>
+      <div id="limits-list" class="limits-list"></div>
+      <div id="global-limits">
+        <label>Neue Karten pro Tag (je Deck)
+          <input type="number" id="new-per-day" min="0" max="999">
+        </label>
+        <label>Wiederholungen pro Tag (je Deck)
+          <input type="number" id="rev-per-day" min="0" max="9999">
+        </label>
+      </div>
+      <p class="muted" id="limits-hint"></p>
       <p class="muted" id="sync-info"></p>
 
       <h4>Aussehen</h4>

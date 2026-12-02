@@ -215,7 +215,7 @@ def due_offset(c, today):
         return 0
     if today is None:                                # Notlösung: ungefähr ein Intervall
         return max(0, int(c.get("interval") or 0))
-    return max(0, int(c.get("due", 0)) - today)
+    return int(c.get("due", 0)) - today              # negativ = schon so viele Tage überfällig
 
 
 def export(key):
@@ -251,11 +251,32 @@ def export(key):
         d = deck_of.get(cid)
         if d:
             introduced[d] = introduced.get(d, 0) + 1
+    # Wiederholungen heute (gelernte Karten, die nicht heute neu eingeführt wurden) – für das Wiederholungs-Limit
+    reviewed = {}
+    for cid in anki("findCards", query="rated:1 -introduced:1"):
+        d = deck_of.get(cid)
+        if d:
+            reviewed[d] = reviewed.get(d, 0) + 1
+    # Tageslimits aus den Deck-Optionen (Voreinstellungen) – die App übernimmt sie pro Deck
+    deck_conf, configs = {}, {}
+    for d in decks:
+        try:
+            cfg = anki("getDeckConfig", deck=d)
+        except Exception:
+            cfg = None
+        if not cfg or "id" not in cfg:
+            continue
+        cid = str(cfg["id"])
+        deck_conf[d] = cid
+        configs[cid] = {"name": cfg.get("name", "Standard"),
+                        "new": int(cfg.get("new", {}).get("perDay", 20)),
+                        "rev": int(cfg.get("rev", {}).get("perDay", 200))}
     t = time.localtime(time.time() - 4 * 3600)     # Anki-Tag beginnt um 4 Uhr
     intro_day = f"{t.tm_year}-{t.tm_mon}-{t.tm_mday}"
 
     return {"decks": decks, "css": css, "cards": cards,
-            "introduced": introduced, "introDay": intro_day}, used_media
+            "introduced": introduced, "reviewedToday": reviewed, "introDay": intro_day,
+            "deckConf": deck_conf, "deckConfigs": configs}, used_media
 
 
 def write_media(key, used_media, state):
@@ -335,6 +356,29 @@ def add_notes(notes, seen, seen_list):
     return added, all_ok
 
 
+def apply_limits(limits, seen, seen_list):
+    """Speichert in der App geänderte Tageslimits in der passenden Anki-Voreinstellung."""
+    done = 0
+    for lim in sorted(limits, key=lambda x: x["ts"]):
+        if lim["lid"] in seen:
+            continue
+        try:
+            cfg = anki("getDeckConfig", deck=lim["deck"])
+            if not cfg or str(cfg.get("id")) != str(lim["cfg"]):
+                raise RuntimeError("Voreinstellung passt nicht mehr zum Deck")
+            cfg["new"]["perDay"] = int(lim["new"])
+            cfg["rev"]["perDay"] = int(lim["rev"])
+            anki("saveDeckConfig", config=cfg)
+            print(f"[{time.strftime('%H:%M:%S')}] ⚙️  Limits für „{cfg.get('name')}“: "
+                  f"{lim['new']} neue / {lim['rev']} Wiederholungen pro Tag gespeichert.")
+            done += 1
+        except Exception as e:
+            print(f"⚠️  Tageslimit konnte nicht gespeichert werden: {e}")
+        seen.add(lim["lid"])
+        seen_list.append(lim["lid"])
+    return done
+
+
 def process_inbox(key, state):
     """Holt die verschlüsselten Bewertungen von iPhone/iPad und trägt sie in Anki ein.
     Gibt die Anzahl neu eingetragener Bewertungen und ob Dateien verarbeitet wurden zurück."""
@@ -349,6 +393,7 @@ def process_inbox(key, state):
     applied = state.setdefault("applied", {})
     reviews, done_files, latest = [], [], {}
     notes_added = 0
+    limits_done = 0
     for fn in files:
         path = os.path.join(INBOX, fn)
         try:
@@ -361,6 +406,9 @@ def process_inbox(key, state):
             continue
         dev = str(msg.get("device", "?"))
         n_added, notes_ok = add_notes(msg.get("notes", []), seen, seen_list)
+        limits_done += apply_limits(msg.get("limits", []), seen, seen_list)
+        for lim in msg.get("limits", []):
+            latest[dev] = max(latest.get(dev, 0), int(lim["ts"]))
         notes_added += n_added
         for r in msg.get("reviews", []):
             latest[dev] = max(latest.get(dev, 0), int(r["ts"]))
@@ -401,7 +449,7 @@ def process_inbox(key, state):
     if ok:
         devs = ", ".join(sorted(latest)) or "Handy"
         print(f"[{time.strftime('%H:%M:%S')}] 📥 {ok} Bewertungen von {devs} in Anki eingetragen.")
-    return ok + notes_added, bool(done_files) or bool(notes_added)
+    return ok + notes_added + limits_done, bool(done_files) or bool(notes_added) or bool(limits_done)
 
 
 def remove_plaintext_leftovers():

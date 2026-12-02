@@ -261,6 +261,18 @@ dialog .primary { width: 100%; margin-top: 8px; padding: 13px; }
 .muted { color: var(--muted); font-size: 13px; }
 .center { text-align: center; }
 
+/* Tageslimits (Anki-Voreinstellungen) */
+.limits-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 6px; }
+.limit-row {
+  display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: end;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px;
+}
+.limit-row .lname { font-weight: 650; min-width: 0; }
+.limit-row .ldecks { display: block; font-size: 12px; color: var(--muted); font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.limit-row label { display: flex; flex-direction: column; gap: 3px; margin: 0; font-size: 11px; color: var(--muted); align-items: stretch; }
+.limit-row input { width: 74px; }
+.limit-row.pending { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
+
 /* Akzentfarbe */
 .swatches { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
 .swatch {
