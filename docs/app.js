@@ -11,7 +11,7 @@ const LEARN_AHEAD = 20 * MIN;      // Lernkarten bis zu 20 min früher zeigen, w
 
 const KEY_STATE = "ankiLite.state.v1";
 const KEY_SETTINGS = "ankiLite.settings.v1";
-const KEY_NEWCOUNT = "ankiLite.newCount.v1";
+const KEY_NEWCOUNT = "ankiLite.newCount.v2";      // neue Karten heute, pro Deck
 const KEY_CRYPTO = "ankiLite.key.v1";
 const CACHE = "anki-lite-v3";      // gleicher Name wie im Service Worker
 const KEY_PENDING = "ankiLite.pending.v1";   // Bewertungen, die noch hochgeladen werden müssen
@@ -97,13 +97,28 @@ function dayKey() {
   const d = new Date(Date.now() - DAY_START_HOUR * 60 * MIN);
   return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
 }
-function newToday() {
+/* Neue Karten heute in einem Deck (wie in Anki: Limit gilt pro Deck).
+ * = was Anki am Mac heute schon eingeführt hat
+ * + was hier gelernt wurde und noch nicht in Anki angekommen ist (sonst zählt es doppelt). */
+function newToday(deck) {
   const nc = load(KEY_NEWCOUNT, {});
-  return nc.day === dayKey() ? nc.count : 0;
+  const items = nc.day === dayKey() ? (nc.items || []) : [];
+  const open = new Set(load(KEY_PENDING, []).concat(load(KEY_SENT, [])).map((r) => r.rid));
+  const local = items.filter((i) => i.deck === deck && (open.has(i.rid) || !ghConfig().token)).length;
+  const anki = data.introDay === dayKey() ? (data.introduced || {})[deck] || 0 : 0;
+  return anki + local;
 }
-function addNewToday(delta) {
-  save(KEY_NEWCOUNT, { day: dayKey(), count: Math.max(0, newToday() + delta) });
+function addNewToday(deck, rid) {
+  const nc = load(KEY_NEWCOUNT, {});
+  const items = nc.day === dayKey() ? (nc.items || []) : [];
+  items.push({ deck, rid });
+  save(KEY_NEWCOUNT, { day: dayKey(), items });
 }
+function removeNewToday(rid) {
+  const nc = load(KEY_NEWCOUNT, {});
+  if (nc.items) save(KEY_NEWCOUNT, { day: nc.day, items: nc.items.filter((i) => i.rid !== rid) });
+}
+const newLeftIn = (deck) => Math.max(0, settings.newPerDay - newToday(deck));
 function fmtInterval(ms) {
   if (ms < 60 * MIN) return Math.max(1, Math.round(ms / MIN)) + " min";
   if (ms < DAY) return Math.round(ms / (60 * MIN)) + " h";
@@ -199,6 +214,7 @@ const shortName = (deck) => deck === "__all__" ? "Alle Decks" : deck.split("::")
 function deckStats() {
   const now = Date.now();
   const stats = { __all__: { due: 0, fresh: 0, total: 0 } };
+  const freshByDeck = {};
   for (const c of data.cards) {
     const s = state[c.id];
     const parts = c.deck.split("::");
@@ -210,9 +226,14 @@ function deckStats() {
       if (!s) st.fresh++;
       else if (s.due <= now) st.due++;
     }
+    if (!s) freshByDeck[c.deck] = (freshByDeck[c.deck] || 0) + 1;
   }
-  const newLeft = Math.max(0, settings.newPerDay - newToday());
-  for (const st of Object.values(stats)) st.newShown = Math.min(st.fresh, newLeft);
+  // Pro Deck begrenzen, dann zu den Oberdecks aufsummieren
+  for (const st of Object.values(stats)) st.newShown = 0;
+  for (const [deck, fresh] of Object.entries(freshByDeck)) {
+    const shown = Math.min(fresh, newLeftIn(deck));
+    for (const n of Object.keys(stats)) if (deckMatches(deck, n)) stats[n].newShown += shown;
+  }
   return stats;
 }
 
@@ -220,10 +241,15 @@ function computeQueue() {
   const now = Date.now();
   let due = null, ahead = null, firstNew = null;
   let dueCount = 0, newCount = 0, nextLater = Infinity;
+  const left = {};                                   // verbleibende neue Karten je Deck
   for (const c of data.cards) {
     if (!deckMatches(c.deck, settings.deck)) continue;
     const s = state[c.id];
-    if (!s) { newCount++; if (!firstNew) firstNew = c; continue; }
+    if (!s) {
+      if (!(c.deck in left)) left[c.deck] = newLeftIn(c.deck);
+      if (left[c.deck] > 0) { left[c.deck]--; newCount++; if (!firstNew) firstNew = c; }
+      continue;
+    }
     if (s.due <= now) {
       dueCount++;
       if (!due || s.due < state[due.id].due) due = c;
@@ -232,9 +258,7 @@ function computeQueue() {
       if (s.ivl < 1 && s.due <= now + LEARN_AHEAD && (!ahead || s.due < state[ahead.id].due)) ahead = c;
     }
   }
-  const newLeft = Math.max(0, settings.newPerDay - newToday());
-  newCount = Math.min(newCount, newLeft);
-  const next = due || (newLeft > 0 ? firstNew : null) || ahead;
+  const next = due || firstNew || ahead;
   return { next, dueCount, newCount, nextLater };
 }
 
@@ -364,9 +388,9 @@ function answer(rating) {
   pending.push(rev);
   save(KEY_PENDING, pending);
   scheduleUpload();
-  undoStack.push({ id: current.id, prev, wasNew: !prev, rid: rev.rid });
+  undoStack.push({ id: current.id, deck: current.deck, prev, wasNew: !prev, rid: rev.rid });
   if (undoStack.length > 50) undoStack.shift();
-  if (!prev) addNewToday(1);
+  if (!prev) addNewToday(current.deck, rev.rid);
   state[current.id] = schedule(prev, rating);
   save(KEY_STATE, state);
   pad.clear();
@@ -377,7 +401,7 @@ function undo() {
   const u = undoStack.pop();
   if (!u) { toast("Nichts zum Rückgängigmachen"); return; }
   if (u.prev) state[u.id] = u.prev; else delete state[u.id];
-  if (u.wasNew) addNewToday(-1);
+  if (u.wasNew) removeNewToday(u.rid);
   const pending = load(KEY_PENDING, []);
   const i = pending.findIndex((r) => r.rid === u.rid);
   if (i >= 0) { pending.splice(i, 1); save(KEY_PENDING, pending); }

@@ -243,7 +243,19 @@ def export(key):
             })
 
     decks = sorted({c["deck"] for c in cards})
-    return {"decks": decks, "css": css, "cards": cards}, used_media
+
+    # Neue Karten, die Anki heute schon eingeführt hat (pro Deck) – für das Tageslimit der App
+    deck_of = {c["id"]: c["deck"] for c in cards}
+    introduced = {}
+    for cid in anki("findCards", query="introduced:1"):
+        d = deck_of.get(cid)
+        if d:
+            introduced[d] = introduced.get(d, 0) + 1
+    t = time.localtime(time.time() - 4 * 3600)     # Anki-Tag beginnt um 4 Uhr
+    intro_day = f"{t.tm_year}-{t.tm_mon}-{t.tm_mday}"
+
+    return {"decks": decks, "css": css, "cards": cards,
+            "introduced": introduced, "introDay": intro_day}, used_media
 
 
 def write_media(key, used_media, state):
