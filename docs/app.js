@@ -680,6 +680,27 @@ const pad = (() => {
     clear() { strokes = []; active = null; activePointer = null; redraw(); },
     setVisible,
     hasInk() { return strokes.some((s) => s.tool === "pen"); },
+    /* Striche in Zeichenreihenfolge mit Richtung, Koordinaten 0–100 im Bereich der Zeichnung */
+    strokeSummary() {
+      const ink = strokes.filter((s) => s.tool === "pen" && s.points.length > 1);
+      if (!ink.length) return "";
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const s of ink) for (const p of s.points) {
+        x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+      }
+      const size = Math.max(1, x1 - x0, y1 - y0);
+      const n = (p) => `(${Math.round(((p.x - x0) / size) * 100)}|${Math.round(((p.y - y0) / size) * 100)})`;
+      const dir = (a, b) => {
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const h = Math.abs(dx) < size * 0.08 ? "" : dx > 0 ? "rechts" : "links";
+        const v = Math.abs(dy) < size * 0.08 ? "" : dy > 0 ? "unten" : "oben";
+        return [v, h].filter(Boolean).join("-") || "Punkt";
+      };
+      return ink.map((s, i) => {
+        const a = s.points[0], b = s.points[s.points.length - 1], m = s.points[Math.floor(s.points.length / 2)];
+        return `Strich ${i + 1}: Start ${n(a)} → Mitte ${n(m)} → Ende ${n(b)}, Richtung nach ${dir(a, b)}`;
+      }).join("\n");
+    },
     /* Zeichnung zuschneiden, auf weißem Hintergrund, als PNG (Base64 ohne Präfix) */
     exportPng() {
       const ink = strokes.filter((s) => s.tool === "pen");
@@ -1054,7 +1075,7 @@ async function blobUrlToBase64(url) {
   return b64eBig(buf);
 }
 
-function showAiResult(res) {
+function showAiResult(res, model) {
   const box = $("ai-result");
   const v = (res.verdict || "").toLowerCase();
   const cls = v.startsWith("richtig") ? "ok" : v.startsWith("teil") ? "part" : "bad";
@@ -1062,7 +1083,8 @@ function showAiResult(res) {
   box.className = "ai-result " + cls;
   box.innerHTML = `<button class="close" aria-label="Schließen">✕</button><b>${icon}</b>` +
     (res.erkannt ? `<div>Erkannt: <b>${escapeHtml(res.erkannt)}</b></div>` : "") +
-    (res.feedback ? `<div>${escapeHtml(res.feedback)}</div>` : "");
+    (res.feedback ? `<div>${escapeHtml(res.feedback)}</div>` : "") +
+    (model ? `<div class="ai-model">${escapeHtml(model)}</div>` : "");
   box.hidden = false;
   box.querySelector(".close").addEventListener("click", () => (box.hidden = true));
   // Antwort aufdecken und passende Bewertung hervorheben (bewerten musst du selbst)
@@ -1079,6 +1101,7 @@ async function checkWithGemini() {
   if (!navigator.onLine) { toast("Für die KI-Prüfung brauchst du Internet"); return; }
   const drawing = pad.exportPng();
   if (!drawing) { toast("Erst deine Antwort mit dem Pencil zeichnen"); return; }
+  const strokesInfo = pad.strokeSummary();
 
   const card = current;
   const question = htmlToText(card.q);
@@ -1095,6 +1118,12 @@ async function checkWithGemini() {
       " (typische Verwechslungen: さ/ち, ぬ/め, わ/れ/ね, る/ろ, シ/ツ, ソ/ン). Achte auf Dakuten/Handakuten und kleine Zeichen (ゃゅょっ)." +
       " Die Strichreihenfolge siehst du im Bild nicht – erwähne sie nur, wenn die Form klar auf einen Fehler hindeutet.\n" +
       "- Formeln und Rechnungen: mathematisch gleichwertige Schreibweisen zählen als richtig.\n" +
+      (strokesInfo
+        ? "\nSo wurde gezeichnet (Striche in Reihenfolge, Koordinaten 0–100, x nach rechts, y nach unten):\n" + strokesInfo + "\n" +
+          "Nutze Reihenfolge und Richtung der Striche, um ähnlich aussehende Zeichen zu unterscheiden – " +
+          "z. B. ソ/ン und シ/ツ: Bei ン und シ wird der lange Strich von unten links nach OBEN rechts gezogen, " +
+          "bei ソ und ツ von oben rechts nach UNTEN links. Bei ソ/ツ sind die kurzen Striche eher senkrecht, bei ン/シ eher waagerecht.\n"
+        : "") +
       "- Sei bei unordentlicher, aber eindeutig richtiger Handschrift nachsichtig.\n" +
       "verdict: 'richtig', 'teilweise' oder 'falsch'. erkannt: was du gelesen hast. " +
       "feedback: höchstens zwei kurze Sätze auf Deutsch mit einem konkreten Tipp, falls etwas nicht stimmt.",
@@ -1158,8 +1187,9 @@ async function checkWithGemini() {
   try {
     // Erst das gewählte Modell; bei Überlastung (503/500/429) oder "gibt's nicht" (404) das nächste
     const models = [gm.model, ...GEMINI_FALLBACKS.filter((m) => m !== gm.model)];
-    let res;
+    let res, usedModel = models[0];
     for (let i = 0; i < models.length; i++) {
+      usedModel = models[i];
       res = await tryModel(models[i]);
       if (![404, 429, 500, 503].includes(res.status)) break;
       if (i < models.length - 1) btn.textContent = "🤖 Ausweichen …";
@@ -1176,7 +1206,7 @@ async function checkWithGemini() {
     const j = await res.json();
     const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
     if (card !== current) return;                // inzwischen andere Karte
-    showAiResult(JSON.parse(text));
+    showAiResult(JSON.parse(text), usedModel);
   } catch (e) {
     toast(e.message && e.message.length < 160 ? e.message : "KI-Prüfung fehlgeschlagen");
   } finally {

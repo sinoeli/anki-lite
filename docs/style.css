@@ -116,6 +116,7 @@ footer {
 .ai-result.bad { border-color: var(--again); }
 .ai-result b { font-size: 17px; }
 .ai-result .close { float: right; background: transparent; padding: 0 4px; font-size: 18px; }
+.ai-result .ai-model { margin-top: 4px; font-size: 12px; color: var(--muted); }
 .answer-btns button.suggest { outline: 3px solid #fff; outline-offset: 2px; }
 
 .answer-btns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
