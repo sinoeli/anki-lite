@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Anki Lite</title>
   <meta name="robots" content="noindex, nofollow">
-  <meta name="theme-color" content="#1e293b">
+  <meta name="theme-color" content="#0a0e19">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -53,7 +53,7 @@
 
   <!-- Hauptseite: alle Decks -->
   <section id="home" class="home" hidden>
-    <div class="summary" id="summary"></div>
+    <div class="hero" id="hero"></div>
     <div id="deck-list" class="deck-list"></div>
     <p class="muted center" id="home-info"></p>
   </section>
@@ -142,6 +142,24 @@
         <input type="number" id="new-per-day" min="0" max="999">
       </label>
       <p class="muted" id="sync-info"></p>
+
+      <h4>Aussehen</h4>
+      <div class="swatches" id="swatches">
+        <button type="button" class="swatch" data-c="#7c6cff" style="--c:#7c6cff" aria-label="Violett"></button>
+        <button type="button" class="swatch" data-c="#4f8cff" style="--c:#4f8cff" aria-label="Blau"></button>
+        <button type="button" class="swatch" data-c="#14b8a6" style="--c:#14b8a6" aria-label="Türkis"></button>
+        <button type="button" class="swatch" data-c="#22c55e" style="--c:#22c55e" aria-label="Grün"></button>
+        <button type="button" class="swatch" data-c="#f59e0b" style="--c:#f59e0b" aria-label="Orange"></button>
+        <button type="button" class="swatch" data-c="#ef4444" style="--c:#ef4444" aria-label="Rot"></button>
+        <button type="button" class="swatch" data-c="#ec4899" style="--c:#ec4899" aria-label="Pink"></button>
+        <input type="color" id="accent-custom" aria-label="Eigene Akzentfarbe">
+      </div>
+      <label>Dunkle Karten
+        <span class="switch"><input type="checkbox" id="dark-cards"><span></span></span>
+      </label>
+      <label>Animationen
+        <span class="switch"><input type="checkbox" id="anims"><span></span></span>
+      </label>
       <div class="row">
         <button type="button" id="btn-reload">Karten neu laden</button>
         <button type="button" id="btn-undo">Letzte Antwort rückgängig</button>

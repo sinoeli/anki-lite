@@ -33,7 +33,7 @@ let data = { decks: [], css: {}, cards: [], exportedAt: 0 };
 let envelope = null;               // verschlüsselte data.json, wie vom Server geladen
 let cryptoKey = null;              // AES-Schlüssel (nur im Speicher)
 let state = load(KEY_STATE, {});
-let settings = Object.assign({ newPerDay: 20, deck: "__all__", draw: false }, load(KEY_SETTINGS, {}));
+let settings = Object.assign({ newPerDay: 20, deck: "__all__", draw: false, accent: "#7c6cff", darkCards: true, anims: true }, load(KEY_SETTINGS, {}));
 let view = "home";
 let current = null;
 let showingAnswer = false;
@@ -121,6 +121,49 @@ function removeNewToday(rid) {
   if (nc.items) save(KEY_NEWCOUNT, { day: nc.day, items: nc.items.filter((i) => i.rid !== rid) });
 }
 const newLeftIn = (deck) => Math.max(0, settings.newPerDay - newToday(deck));
+
+/* ---------- Statistik (gelernte Karten pro Tag auf diesem Gerät) ---------- */
+const KEY_STATS = "ankiLite.stats.v1";
+function bumpStats(delta) {
+  const st = load(KEY_STATS, { days: {} });
+  const k = dayKey();
+  st.days[k] = Math.max(0, (st.days[k] || 0) + delta);
+  const keys = Object.keys(st.days);
+  if (keys.length > 130) keys.sort((a, b) => dayKeyTime(a) - dayKeyTime(b)).slice(0, keys.length - 120).forEach((x) => delete st.days[x]);
+  save(KEY_STATS, st);
+}
+function dayKeyTime(k) { const [y, m, d] = k.split("-").map(Number); return new Date(y, m - 1, d).getTime(); }
+function dayKeyOffset(offset) {
+  const d = new Date(Date.now() - DAY_START_HOUR * 60 * MIN);
+  d.setDate(d.getDate() + offset);
+  return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
+}
+function studyStats() {
+  const days = load(KEY_STATS, { days: {} }).days;
+  const today = days[dayKey()] || 0;
+  let streak = 0;
+  for (let i = today ? 0 : -1; ; i--) { if (days[dayKeyOffset(i)]) streak++; else break; }
+  const week = [];
+  for (let i = -6; i <= 0; i++) {
+    const d = new Date(Date.now() - DAY_START_HOUR * 60 * MIN);
+    d.setDate(d.getDate() + i);
+    week.push({ n: days[dayKeyOffset(i)] || 0, label: d.toLocaleDateString("de-DE", { weekday: "short" }).slice(0, 2), today: i === 0 });
+  }
+  return { today, streak, week };
+}
+
+/* ---------- Aussehen ---------- */
+function applyTheme() {
+  const root = document.documentElement.style;
+  const acc = settings.accent || "#7c6cff";
+  root.setProperty("--accent", acc);
+  const h = acc.replace("#", "");
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16));
+  root.setProperty("--accent-text", (0.299 * r + 0.587 * g + 0.114 * b) > 170 ? "#0b0f1a" : "#fff");
+  document.body.classList.toggle("dark-cards", settings.darkCards !== false);
+  document.querySelectorAll("#swatches .swatch").forEach((b) => b.classList.toggle("active", b.dataset.c === acc));
+}
+const animsOn = () => settings.anims !== false && !matchMedia("(prefers-reduced-motion: reduce)").matches;
 function fmtInterval(ms) {
   if (ms < 60 * MIN) return Math.max(1, Math.round(ms / MIN)) + " min";
   if (ms < DAY) return Math.round(ms / (60 * MIN)) + " h";
@@ -280,15 +323,43 @@ function showView(v) {
   if (study) render();
   else if (edit) openEditor();
   else renderHome();
+  const el = study ? $("stage") : edit ? $("editor") : $("home");
+  if (animsOn()) { el.classList.remove("view-in"); void el.offsetWidth; el.classList.add("view-in"); }
 }
 
 function renderHome() {
   $("title").textContent = "Anki Lite";
   const stats = deckStats();
   const all = stats.__all__;
-  $("summary").innerHTML =
-    `<div class="s-due"><b>${all.due}</b><span>fällig</span></div>` +
-    `<div class="s-new"><b>${all.newShown}</b><span>neu heute</span></div>`;
+  const ss = studyStats();
+  const remaining = all.due + all.newShown;
+  const pct = ss.today + remaining ? Math.round((ss.today / (ss.today + remaining)) * 100) : (ss.today ? 100 : 0);
+  const C = 2 * Math.PI * 50;
+  const maxWeek = Math.max(1, ...ss.week.map((w) => w.n));
+  $("hero").innerHTML =
+    `<div class="ring">
+       <svg viewBox="0 0 120 120">
+         <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+           <stop offset="0" stop-color="var(--accent-2)"/><stop offset="1" stop-color="var(--accent)"/></linearGradient></defs>
+         <circle class="track" cx="60" cy="60" r="50" fill="none" stroke-width="11"/>
+         <circle class="prog" cx="60" cy="60" r="50" fill="none" stroke-width="11"
+           stroke-dasharray="${C}" stroke-dashoffset="${animsOn() ? C : C * (1 - pct / 100)}" data-target="${C * (1 - pct / 100)}"/>
+       </svg>
+       <div class="ring-label"><b>${pct}%</b><span>heute</span></div>
+     </div>
+     <div class="hero-stats">
+       <div class="stat"><b>${ss.today}</b><span>heute gelernt</span></div>
+       <div class="stat streak"><b>${ss.streak ? "🔥 " + ss.streak : "–"}</b><span>${ss.streak === 1 ? "Tag in Folge" : "Tage in Folge"}</span></div>
+       <div class="stat due"><b>${all.due}</b><span>fällig</span></div>
+       <div class="stat new"><b>${all.newShown}</b><span>neu heute</span></div>
+     </div>
+     <div class="week">${ss.week.map((w) =>
+       `<div class="day${w.today ? " today" : ""}"><div class="bar${w.n ? " on" : ""}" style="height:${w.n ? Math.max(12, (w.n / maxWeek) * 100) : 6}%"></div><small>${w.label}</small></div>`).join("")}
+     </div>`;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    const prog = document.querySelector("#hero .prog");
+    if (prog) prog.style.strokeDashoffset = prog.dataset.target;
+  }));
 
   const names = Object.keys(stats).filter((n) => n !== "__all__")
     .sort((a, b) => a.replace(/::/g, "\u0001").localeCompare(b.replace(/::/g, "\u0001"), "de"));
@@ -304,10 +375,10 @@ function renderHome() {
   };
 
   let html = row("__all__", 0, "all");
-  for (const n of names) {
+  names.forEach((n, i) => {
     const depth = n.split("::").length - 1;
-    html += row(n, depth, depth ? "child" : "");
-  }
+    html += row(n, depth, depth ? "child" : "").replace('style="', `style="animation-delay:${Math.min(i, 12) * 25}ms;`);
+  });
   $("deck-list").innerHTML = data.cards.length ? html : "";
   $("home-info").textContent = data.cards.length
     ? `${data.cards.length} Karten · Stand ${new Date(data.exportedAt).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })}`
@@ -328,7 +399,8 @@ function render() {
   const q = computeQueue();
   $("c-new").textContent = q.newCount;
   $("c-due").textContent = q.dueCount;
-  if ((q.next && q.next.id) !== (current && current.id)) pad.clear();
+  const cardChanged = (q.next && q.next.id) !== (current && current.id);
+  if (cardChanged) pad.clear();
   current = q.next;
   showingAnswer = false;
   $("ai-result").hidden = true;
@@ -356,6 +428,10 @@ function render() {
   $("model-css").textContent = data.css[current.model] || "";
   setCardHtml(current.q);
   updateCheckButton();
+  if (cardChanged && animsOn()) {
+    const w = $("card-wrap");
+    w.classList.remove("card-enter"); void w.offsetWidth; w.classList.add("card-enter");
+  }
 }
 
 function setCardHtml(html) {
@@ -371,7 +447,19 @@ function setCardHtml(html) {
 function showAnswer() {
   if (!current || showingAnswer) return;
   showingAnswer = true;
-  setCardHtml(current.a);
+  const card = current;
+  if (animsOn() && $("card").animate) {
+    // Karte umdrehen: halb drehen, Rückseite einsetzen, zurückdrehen
+    const el = $("card");
+    el.animate([{ transform: "rotateY(0deg)" }, { transform: "rotateY(90deg)" }], { duration: 140, easing: "ease-in" })
+      .finished.then(() => {
+        if (current !== card) return;
+        setCardHtml(card.a);
+        el.animate([{ transform: "rotateY(-90deg)" }, { transform: "rotateY(0deg)" }], { duration: 200, easing: "cubic-bezier(.2,.8,.2,1)" });
+      });
+  } else {
+    setCardHtml(current.a);
+  }
   const now = Date.now();
   for (let r = 1; r <= 4; r++) {
     const s = schedule(state[current.id], r, now);
@@ -395,6 +483,7 @@ function answer(rating) {
   if (!prev) addNewToday(current.deck, rev.rid);
   state[current.id] = schedule(prev, rating);
   save(KEY_STATE, state);
+  bumpStats(1);
   pad.clear();
   render();
 }
@@ -404,6 +493,7 @@ function undo() {
   if (!u) { toast("Nichts zum Rückgängigmachen"); return; }
   if (u.prev) state[u.id] = u.prev; else delete state[u.id];
   if (u.wasNew) removeNewToday(u.rid);
+  bumpStats(-1);
   const pending = load(KEY_PENDING, []);
   const i = pending.findIndex((r) => r.rid === u.rid);
   if (i >= 0) { pending.splice(i, 1); save(KEY_PENDING, pending); }
@@ -577,7 +667,7 @@ const pad = (() => {
   let activePointer = null;
   let tool = "pen";
   let penSeen = false;
-  const INK = "#2563eb";
+  const inkColor = () => document.body.classList.contains("dark-cards") ? "#a5b4fc" : "#2563eb";
 
   function resize() {
     const dpr = window.devicePixelRatio || 1;
@@ -594,7 +684,7 @@ const pad = (() => {
   function drawSegment(stroke, a, b) {
     ctx.save();
     ctx.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
-    ctx.strokeStyle = INK;
+    ctx.strokeStyle = inkColor();
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.lineWidth = widthFor(stroke, (a.p + b.p) / 2);
@@ -1251,6 +1341,10 @@ document.querySelectorAll("#answer-btns button").forEach((b) =>
 
 $("btn-settings").addEventListener("click", () => {
   $("new-per-day").value = settings.newPerDay;
+  $("accent-custom").value = settings.accent || "#7c6cff";
+  $("dark-cards").checked = settings.darkCards !== false;
+  $("anims").checked = settings.anims !== false;
+  applyTheme();
   const gh = ghConfig();
   $("gh-token").value = gh.token;
   $("gh-repo").value = gh.repo;
@@ -1272,6 +1366,16 @@ $("btn-export").addEventListener("click", exportState);
 $("btn-import").addEventListener("click", () => $("file-import").click());
 $("file-import").addEventListener("change", (e) => { if (e.target.files[0]) importState(e.target.files[0]); e.target.value = ""; });
 $("btn-lock").addEventListener("click", lockDevice);
+function setAccent(c) {
+  settings.accent = c;
+  save(KEY_SETTINGS, settings);
+  applyTheme();
+  if (view === "home") renderHome();
+}
+$("swatches").addEventListener("click", (e) => { const b = e.target.closest(".swatch"); if (b) setAccent(b.dataset.c); });
+$("accent-custom").addEventListener("input", (e) => setAccent(e.target.value));
+$("dark-cards").addEventListener("change", (e) => { settings.darkCards = e.target.checked; save(KEY_SETTINGS, settings); applyTheme(); });
+$("anims").addEventListener("change", (e) => { settings.anims = e.target.checked; save(KEY_SETTINGS, settings); applyTheme(); });
 $("btn-gh-save").addEventListener("click", () => {
   save(KEY_GH, { token: $("gh-token").value.trim(), repo: $("gh-repo").value.trim() });
   save(KEY_LASTUP, Object.assign(load(KEY_LASTUP, {}), { error: null }));
@@ -1307,5 +1411,6 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }
 
+applyTheme();
 showView("home");
 loadData().then(() => scheduleUpload(5000));
