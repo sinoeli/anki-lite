@@ -38,6 +38,7 @@ DOCS = os.path.join(HERE, "docs")
 MEDIA_OUT = os.path.join(DOCS, "m")             # verschlüsselte Bilder
 DATA_FILE = os.path.join(DOCS, "data.json")      # verschlüsselte Karten
 STATE_FILE = os.path.join(HERE, ".sync_state.json")  # lokal, wird nicht hochgeladen
+INBOX = os.path.join(HERE, "inbox")              # verschlüsselte Bewertungen von iPhone/iPad
 
 KEYCHAIN_SERVICE = "anki-lite"
 KEYCHAIN_ACCOUNT = "master-password"
@@ -135,6 +136,8 @@ def get_password(force_new=False):
             return pw
         if sys.platform != "darwin" and os.path.isfile(DATA_FILE):
             return getpass.getpass("🔐 Master-Passwort: ")
+    if not sys.stdin.isatty():
+        sys.exit("❌ Kein Master-Passwort im Schlüsselbund. Führ einmal 'python3 sync_anki.py' im Terminal aus.")
     return ask_new_password()
 
 
@@ -193,25 +196,31 @@ def clean_html(text, key, used_media):
     return IMG_RE.sub(repl, text).strip()
 
 
-def due_offsets():
-    """Fälligkeit (in Tagen ab heute) für Karten, die in Anki schon gelernt wurden."""
-    offs = {}
-    for cid in anki("findCards", query="is:learn"):
-        offs[cid] = 0
-    for cid in anki("findCards", query="is:review prop:due<=0"):
-        offs[cid] = 0
-    for d in range(1, 31):
-        for cid in anki("findCards", query=f"is:review prop:due={d}"):
-            offs[cid] = d
-    for lo, hi, mid in [(31, 60, 45), (61, 120, 90), (121, 365, 240), (366, 100000, 450)]:
-        for cid in anki("findCards", query=f"is:review prop:due>={lo} prop:due<={hi}"):
-            offs.setdefault(cid, mid)
-    return offs
+def today_daynum():
+    """Ankis interne Tagesnummer für heute (Referenz über eine Karte mit bekanntem Abstand)."""
+    for d in list(range(0, 60)) + list(range(-1, -60, -1)):
+        ids = anki("findCards", query=f"is:review -is:learn prop:due={d}")
+        if ids:
+            info = anki("cardsInfo", cards=ids[:1])[0]
+            return info["due"] - d
+    return None
+
+
+def due_offset(c, today):
+    """Fälligkeit in Tagen ab heute. None = in Anki noch neu."""
+    ctype, queue = c.get("type", 0), c.get("queue", 0)
+    if ctype == 0 or queue == 0:
+        return None
+    if ctype in (1, 3) or queue in (1, 3):          # Lernen / Wiederlernen
+        return 0
+    if today is None:                                # Notlösung: ungefähr ein Intervall
+        return max(0, int(c.get("interval") or 0))
+    return max(0, int(c.get("due", 0)) - today)
 
 
 def export(key):
     card_ids = sorted(anki("findCards", query="deck:*"))
-    offsets = due_offsets()
+    today = today_daynum()
     cards, css, used_media = [], {}, {}
 
     for i in range(0, len(card_ids), 500):
@@ -230,7 +239,7 @@ def export(key):
                 "a": clean_html(c["answer"], key, used_media),
                 "ivl": max(0, int(c.get("interval") or 0)),
                 "ease": round(factor / 1000, 2),
-                "due": offsets.get(c["cardId"]),
+                "due": due_offset(c, today),
             })
 
     decks = sorted({c["deck"] for c in cards})
@@ -268,6 +277,121 @@ def write_media(key, used_media, state):
     return changed
 
 
+_model_cache = {}
+
+
+def resolve_model():
+    """Findet den einfachen Notiztyp (Basic / Einfach) und seine beiden ersten Felder."""
+    if "m" not in _model_cache:
+        names = anki("modelNames")
+        model = next((n for n in ("Basic", "Einfach", "Basis", "Básico", "Basique") if n in names), None)
+        if model is None:
+            model = next((n for n in names if not any(x in n.lower() for x in ("cloze", "lücke", "reverse", "umgekehrt"))), names[0])
+        fields = anki("modelFieldNames", modelName=model)
+        _model_cache["m"] = (model, fields[0], fields[1])
+    return _model_cache["m"]
+
+
+def side_html(nid, side, text, img_b64):
+    out = html.escape(text or "").replace("\n", "<br>")
+    if img_b64:
+        fname = f"ankilite-{nid}-{side}.png"
+        anki("storeMediaFile", filename=fname, data=img_b64)
+        out += ("<br>" if out else "") + f'<img src="{fname}">'
+    return out
+
+
+def add_notes(notes, seen, seen_list):
+    """Legt am iPad/iPhone erstellte Karten in Anki an. Gibt (Anzahl, alles_ok) zurück."""
+    added, all_ok = 0, True
+    for n in notes:
+        if n["nid"] in seen:
+            continue
+        try:
+            model, f_front, f_back = resolve_model()
+            anki("createDeck", deck=n["deck"])
+            fields = {f_front: side_html(n["nid"], "vorne", n.get("front"), n.get("frontImg")),
+                      f_back: side_html(n["nid"], "hinten", n.get("back"), n.get("backImg"))}
+            anki("addNote", note={"deckName": n["deck"], "modelName": model, "fields": fields,
+                                  "tags": ["anki-lite"], "options": {"allowDuplicate": True}})
+            seen.add(n["nid"])
+            seen_list.append(n["nid"])
+            added += 1
+        except Exception as e:
+            all_ok = False
+            print(f"⚠️  Neue Karte konnte nicht angelegt werden ({n.get('deck')}): {e}")
+    return added, all_ok
+
+
+def process_inbox(key, state):
+    """Holt die verschlüsselten Bewertungen von iPhone/iPad und trägt sie in Anki ein.
+    Gibt die Anzahl neu eingetragener Bewertungen und ob Dateien verarbeitet wurden zurück."""
+    if not os.path.isdir(INBOX):
+        return 0, False
+    files = sorted(f for f in os.listdir(INBOX) if f.endswith(".json"))
+    if not files:
+        return 0, False
+
+    seen_list = state.get("seen", [])
+    seen = set(seen_list)
+    applied = state.setdefault("applied", {})
+    reviews, done_files, latest = [], [], {}
+    notes_added = 0
+    for fn in files:
+        path = os.path.join(INBOX, fn)
+        try:
+            with open(path, encoding="utf-8") as f:
+                env = json.load(f)
+            plain = AESGCM(key).decrypt(base64.b64decode(env["iv"]), base64.b64decode(env["ct"]), None)
+            msg = json.loads(plain)
+        except Exception:
+            print(f"⚠️  {fn} lässt sich nicht entschlüsseln (altes Passwort?) – bleibt liegen.")
+            continue
+        dev = str(msg.get("device", "?"))
+        n_added, notes_ok = add_notes(msg.get("notes", []), seen, seen_list)
+        notes_added += n_added
+        for r in msg.get("reviews", []):
+            latest[dev] = max(latest.get(dev, 0), int(r["ts"]))
+            if r["rid"] not in seen:
+                reviews.append(r)
+        if notes_ok:
+            done_files.append(path)      # sonst nächste Minute nochmal versuchen
+
+    reviews.sort(key=lambda r: r["ts"])
+    ok = 0
+    if reviews:
+        answers = [{"cardId": int(r["cardId"]), "ease": int(r["ease"])} for r in reviews]
+        results = None
+        try:
+            results = []
+            for i in range(0, len(answers), 200):
+                results += anki("answerCards", answers=answers[i:i + 200])
+        except Exception as e:
+            results = None
+            hint = ("Dein AnkiConnect ist zu alt. In Anki: Extras → Erweiterungen → AnkiConnect → "
+                    "'Nach Updates suchen', dann Anki neu starten.") if "unsupported" in str(e).lower() else str(e)
+            print(f"⚠️  Bewertungen konnten nicht eingetragen werden: {hint}")
+            done_files = []          # Dateien liegen lassen, nächste Minute neu versuchen
+            latest = {}
+        if results is not None:
+            ok = sum(1 for x in results if x)
+            for r in reviews:
+                seen_list.append(r["rid"])
+                seen.add(r["rid"])
+    for dev, ts in latest.items():
+        applied[dev] = max(applied.get(dev, 0), ts)
+    state["seen"] = seen_list[-5000:]
+    if notes_added:
+        print(f"[{time.strftime('%H:%M:%S')}] 🆕 {notes_added} neue Karte(n) vom Gerät in Anki angelegt.")
+
+    for path in done_files:
+        os.remove(path)
+    if ok:
+        devs = ", ".join(sorted(latest)) or "Handy"
+        print(f"[{time.strftime('%H:%M:%S')}] 📥 {ok} Bewertungen von {devs} in Anki eingetragen.")
+    return ok + notes_added, bool(done_files) or bool(notes_added)
+
+
 def remove_plaintext_leftovers():
     """Alte unverschlüsselte Dateien aus früheren Versionen löschen."""
     old_cards = os.path.join(DOCS, "cards.json")
@@ -280,7 +404,7 @@ def remove_plaintext_leftovers():
         print("🧹 Alter unverschlüsselter Bilder-Ordner entfernt.")
 
 
-def run_once(password, do_push):
+def run_once(password, do_push, quiet=False):
     state = load_state()
     # Salt bleibt gleich, solange das Passwort gleich bleibt → die App muss nicht neu entsperrt werden
     key = derive_key(password, base64.b64decode(state["salt"])) if "salt" in state else None
@@ -289,7 +413,12 @@ def run_once(password, do_push):
         key = derive_key(password, base64.b64decode(state["salt"]))
         state["kcv"] = hmac.new(key, b"check", hashlib.sha256).hexdigest()
 
+    if do_push:
+        git_pull()
+    _, inbox_done = process_inbox(key, state)
+
     data, used_media = export(key)
+    data["applied"] = state.get("applied", {})   # sagt den Geräten, welche Bewertungen schon in Anki sind
     plain = json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     digest = hashlib.sha256(plain.encode()).hexdigest()
 
@@ -311,10 +440,11 @@ def run_once(password, do_push):
     elif media_changed:
         print(f"[{stamp}] 🔒 Bilder aktualisiert.")
     else:
-        print(f"[{stamp}] Keine Änderungen.")
+        if not quiet:
+            print(f"[{stamp}] Keine Änderungen.")
     save_state(state)
 
-    if do_push and (cards_changed or media_changed):
+    if do_push and (cards_changed or media_changed or inbox_done):
         push()
 
 
@@ -323,14 +453,30 @@ def git(*args):
     return subprocess.run(["git", "-C", HERE, *args], capture_output=True, text=True)
 
 
+def is_repo():
+    return git("rev-parse", "--is-inside-work-tree").returncode == 0
+
+
+def git_pull():
+    """Holt neue Bewertungen, die iPhone/iPad in inbox/ hochgeladen haben."""
+    if not is_repo():
+        return
+    r = git("pull", "--rebase", "--autostash", "-q")
+    if r.returncode != 0:
+        git("rebase", "--abort")
+        print("⚠️  Konnte nicht von GitHub laden:\n" + r.stderr.strip())
+
+
 def push():
-    if git("rev-parse", "--is-inside-work-tree").returncode != 0:
+    if not is_repo():
         print("⚠️  Dieser Ordner ist noch kein Git-Repository – siehe ANLEITUNG.md.")
         return
-    git("add", "-A", "docs")
+    git("add", "-A", "--", "docs")
+    git("add", "-A", "--", "inbox")      # schlägt still fehl, wenn es inbox/ (noch) nicht gibt
     if git("diff", "--cached", "--quiet").returncode == 0:
         return
     git("commit", "-m", f"Karten-Update {time.strftime('%Y-%m-%d %H:%M')}")
+    git("pull", "--rebase", "--autostash", "-q")
     r = git("push")
     if r.returncode == 0:
         print("☁️  Hochgeladen – in ca. 1 Minute auf iPad/iPhone verfügbar.")
@@ -356,12 +502,15 @@ def main():
         return
 
     print(f"👀 Watch-Modus: prüfe alle {args.interval} s. Beenden mit Strg+C.")
+    was_running = None
     while True:
         try:
-            if anki_running():
-                run_once(password, args.push)
-            else:
-                print(f"[{time.strftime('%H:%M:%S')}] Anki ist gerade nicht offen – warte …")
+            running = anki_running()
+            if running != was_running:
+                print(f"[{time.strftime('%H:%M:%S')}] " + ("Anki ist offen – synchronisiere." if running else "Anki ist zu – warte, bis es geöffnet wird …"))
+                was_running = running
+            if running:
+                run_once(password, args.push, quiet=True)
         except Exception as e:
             print(f"⚠️  Fehler: {e}")
         time.sleep(args.interval)

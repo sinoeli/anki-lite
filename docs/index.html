@@ -47,6 +47,7 @@
     </div>
     <span id="offline" class="offline" hidden>offline</span>
     <button id="btn-draw" class="icon" aria-label="Zeichenmodus" hidden>✏️</button>
+    <button id="btn-add" class="icon add" aria-label="Neue Karte">＋</button>
     <button id="btn-settings" class="icon" aria-label="Einstellungen">⚙︎</button>
   </header>
 
@@ -55,6 +56,47 @@
     <div class="summary" id="summary"></div>
     <div id="deck-list" class="deck-list"></div>
     <p class="muted center" id="home-info"></p>
+  </section>
+
+  <!-- Neue Karte -->
+  <section id="editor" class="editor" hidden>
+    <label class="field">Deck
+      <select id="ed-deck"></select>
+    </label>
+    <input type="text" id="ed-newdeck" class="ed-input" placeholder="Name des neuen Decks, z. B. Statik::TM2" hidden>
+
+    <div class="side">
+      <div class="side-head">Vorderseite</div>
+      <textarea id="ed-front" class="ed-input" rows="2" placeholder="Text – mit dem Pencil kannst du auch direkt hier reinschreiben"></textarea>
+      <div class="draw-box">
+        <canvas id="ed-front-pad"></canvas>
+        <span class="draw-hint">✏️ Hier mit dem Apple Pencil zeichnen (optional)</span>
+        <div class="draw-tools" data-pad="front">
+          <button data-act="pen" class="active" aria-label="Stift">✒️</button>
+          <button data-act="eraser" aria-label="Radierer">🧽</button>
+          <button data-act="undo" aria-label="Strich zurück">↶</button>
+          <button data-act="clear" aria-label="Löschen">🗑</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="side">
+      <div class="side-head">Rückseite</div>
+      <textarea id="ed-back" class="ed-input" rows="2" placeholder="Text – oder unten zeichnen"></textarea>
+      <div class="draw-box">
+        <canvas id="ed-back-pad"></canvas>
+        <span class="draw-hint">✏️ Hier mit dem Apple Pencil zeichnen (optional)</span>
+        <div class="draw-tools" data-pad="back">
+          <button data-act="pen" class="active" aria-label="Stift">✒️</button>
+          <button data-act="eraser" aria-label="Radierer">🧽</button>
+          <button data-act="undo" aria-label="Strich zurück">↶</button>
+          <button data-act="clear" aria-label="Löschen">🗑</button>
+        </div>
+      </div>
+    </div>
+
+    <button id="ed-save" class="primary ed-save">Karte speichern</button>
+    <p class="muted center" id="ed-info"></p>
   </section>
 
   <!-- Lernen -->
@@ -71,6 +113,7 @@
       </div>
     </main>
     <canvas id="pad" class="pad" hidden></canvas>
+    <div id="ai-result" class="ai-result" hidden></div>
     <div id="pad-tools" class="pad-tools" hidden>
       <button data-tool="pen" class="active" aria-label="Stift">✒️</button>
       <button data-tool="eraser" aria-label="Radierer">🧽</button>
@@ -80,7 +123,10 @@
   </div>
 
   <footer id="footer" hidden>
-    <button id="btn-show" class="show">Antwort zeigen</button>
+    <div class="show-row">
+      <button id="btn-check" class="check" hidden>🤖 Prüfen</button>
+      <button id="btn-show" class="show">Antwort zeigen</button>
+    </div>
     <div id="answer-btns" class="answer-btns" hidden>
       <button data-r="1" class="again"><small id="p1"></small>Nochmal</button>
       <button data-r="2" class="hard"><small id="p2"></small>Schwer</button>
@@ -104,6 +150,29 @@
         <button type="button" id="btn-export">Lernstand sichern</button>
         <button type="button" id="btn-import">Lernstand laden</button>
         <input type="file" id="file-import" accept=".json" hidden>
+      </div>
+      <h4>Lernfortschritt → Anki am Mac</h4>
+      <label class="stack">GitHub-Token
+        <input type="password" id="gh-token" autocomplete="off" placeholder="github_pat_…">
+      </label>
+      <label class="stack">Repository
+        <input type="text" id="gh-repo" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <p class="muted" id="sync-status"></p>
+      <div class="row">
+        <button type="button" id="btn-gh-save">Token speichern</button>
+        <button type="button" id="btn-sync-now">Jetzt hochladen</button>
+      </div>
+      <h4>KI-Prüfung (Gemini)</h4>
+      <label class="stack">Gemini-API-Key
+        <input type="password" id="gm-key" autocomplete="off" placeholder="AIza…">
+      </label>
+      <label class="stack">Modell
+        <input type="text" id="gm-model" autocomplete="off" autocapitalize="off" spellcheck="false">
+      </label>
+      <p class="muted">Im Zeichenmodus erscheint beim Lernen „🤖 Prüfen“. Deine Zeichnung und der Karteninhalt werden dafür an Google geschickt.</p>
+      <div class="row">
+        <button type="button" id="btn-gm-save">Gemini speichern</button>
       </div>
       <div class="row">
         <button type="button" id="btn-lock" class="danger">Gerät sperren (Passwort vergessen)</button>

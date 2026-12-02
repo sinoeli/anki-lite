@@ -14,6 +14,16 @@ const KEY_SETTINGS = "ankiLite.settings.v1";
 const KEY_NEWCOUNT = "ankiLite.newCount.v1";
 const KEY_CRYPTO = "ankiLite.key.v1";
 const CACHE = "anki-lite-v3";      // gleicher Name wie im Service Worker
+const KEY_PENDING = "ankiLite.pending.v1";   // Bewertungen, die noch hochgeladen werden müssen
+const KEY_SENT = "ankiLite.sent.v1";         // hochgeladen, aber noch nicht in Anki bestätigt
+const KEY_NOTES = "ankiLite.notes.v1";       // am Gerät erstellte Karten, die noch hochgeladen werden müssen
+const KEY_GEMINI = "ankiLite.gemini.v1";
+const GEMINI_DEFAULT_MODEL = "gemini-3.8-flash";
+const KEY_DEVICE = "ankiLite.device.v1";
+const KEY_GH = "ankiLite.github.v1";
+const KEY_LASTUP = "ankiLite.lastUpload.v1";
+const KEY_VERSION = "ankiLite.version";
+const UPLOAD_DELAY = 90 * 1000;              // nach dem Lernen kurz warten (Zeit für "Rückgängig")
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,7 +57,7 @@ async function deriveRawKey(password, saltB64, iterations) {
     { name: "PBKDF2", hash: "SHA-256", salt: b64d(saltB64), iterations }, base, 256);
   return new Uint8Array(bits);
 }
-const importAesKey = (raw) => crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["decrypt"]);
+const importAesKey = (raw) => crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
 
 async function decryptEnvelope(key, env) {
   const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64d(env.iv) }, key, b64d(env.ct));
@@ -108,6 +118,7 @@ function fmtInterval(ms) {
  * Wiederholung (ivl ≥ 1): Intervall × Leichtigkeit (ease) */
 function schedule(prev, rating, now = Date.now()) {
   const s = prev ? { ...prev } : { ivl: 0, ease: 2.5, step: 0, reps: 0, lapses: 0 };
+  delete s.fromAnki; delete s.legacy;
   s.reps++;
 
   if (s.ivl < 1) {                       // neu oder in der Lernphase
@@ -138,24 +149,48 @@ function schedule(prev, rating, now = Date.now()) {
   return s;
 }
 
-/* Lernstand aus Anki übernehmen, wenn die Karte am Mac schon gelernt wurde */
-function seedFromAnki() {
-  let changed = false;
-  for (const c of data.cards) {
-    if (state[c.id] || c.due == null) continue;
-    const base = data.exportedAt || Date.now();
-    state[c.id] = {
-      ivl: c.ivl >= 1 ? c.ivl : 0,
-      ease: c.ease || 2.5,
-      step: c.ivl >= 1 ? 0 : 1,
-      reps: 1, lapses: 0,
-      due: c.due === 0 ? base : dayStartOf(base) + c.due * DAY,
-      fromAnki: true,
-    };
-    changed = true;
-  }
-  if (changed) save(KEY_STATE, state);
+/* Lernstand mit Anki abgleichen.
+ * Anki am Mac ist die Hauptquelle: Für jede Karte übernimmt die App Ankis Stand –
+ * außer für Karten, deren Bewertungen von diesem Gerät noch nicht in Anki angekommen sind. */
+function seedState(c, base) {
+  return {
+    ivl: c.ivl >= 1 ? c.ivl : 0,
+    ease: c.ease || 2.5,
+    step: c.ivl >= 1 ? 0 : 1,
+    reps: 1, lapses: 0,
+    due: c.due === 0 ? base : dayStartOf(base) + c.due * DAY,
+    fromAnki: true,
+  };
 }
+
+function reconcile() {
+  const appliedTs = (data.applied && data.applied[deviceId()]) || 0;
+  let sent = load(KEY_SENT, []);
+  const before = sent.length;
+  sent = sent.filter((r) => r.ts > appliedTs);       // in Anki angekommen → bestätigt
+  if (sent.length !== before) save(KEY_SENT, sent);
+  const busy = new Set([...load(KEY_PENDING, []), ...sent].map((r) => r.cardId));
+  const base = data.exportedAt || Date.now();
+
+  for (const c of data.cards) {
+    if (busy.has(c.id)) continue;
+    const s = state[c.id];
+    if (s && s.legacy) continue;                       // vor dem Sync-Update gelernt → behalten
+    if (c.due == null) { if (s) delete state[c.id]; continue; }
+    state[c.id] = seedState(c, base);
+  }
+  save(KEY_STATE, state);
+}
+
+/* Einmalig beim Update: bisher am Gerät Gelerntes behalten (Anki kennt es nicht) */
+(function migrate() {
+  if (load(KEY_VERSION, 0) >= 2) return;
+  for (const s of Object.values(state)) {
+    if (!s.fromAnki || s.reps > 1) s.legacy = true;
+  }
+  save(KEY_STATE, state);
+  save(KEY_VERSION, 2);
+})();
 
 /* ---------- Decks & Zähler ---------- */
 const deckMatches = (cardDeck, deck) => deck === "__all__" || cardDeck === deck || cardDeck.startsWith(deck + "::");
@@ -206,15 +241,19 @@ function computeQueue() {
 /* ---------- Ansichten ---------- */
 function showView(v) {
   view = v;
-  const study = v === "study";
-  $("home").hidden = study;
+  const study = v === "study", home = v === "home", edit = v === "editor";
+  $("home").hidden = !home;
+  $("editor").hidden = !edit;
   $("stage").hidden = !study;
   $("footer").hidden = !study;
-  $("btn-back").hidden = !study;
+  $("btn-back").hidden = home;
   $("counts").hidden = !study;
   $("btn-draw").hidden = !study;
+  $("btn-add").hidden = !home;
   pad.setVisible(study && !!settings.draw);
-  if (study) render(); else renderHome();
+  if (study) render();
+  else if (edit) openEditor();
+  else renderHome();
 }
 
 function renderHome() {
@@ -266,6 +305,9 @@ function render() {
   if ((q.next && q.next.id) !== (current && current.id)) pad.clear();
   current = q.next;
   showingAnswer = false;
+  $("ai-result").hidden = true;
+  document.querySelectorAll("#answer-btns button.suggest").forEach((b) => b.classList.remove("suggest"));
+  updateCheckButton();
 
   if (!current) {
     $("card-wrap").hidden = true;
@@ -287,6 +329,7 @@ function render() {
   $("answer-btns").hidden = true;
   $("model-css").textContent = data.css[current.model] || "";
   setCardHtml(current.q);
+  updateCheckButton();
 }
 
 function setCardHtml(html) {
@@ -309,13 +352,19 @@ function showAnswer() {
     $("p" + r).textContent = s.ivl >= 1 ? fmtInterval(s.ivl * DAY) : fmtInterval(s.due - now);
   }
   $("btn-show").hidden = true;
+  $("btn-check").hidden = true;
   $("answer-btns").hidden = false;
 }
 
 function answer(rating) {
   if (!current || !showingAnswer) return;
   const prev = state[current.id];
-  undoStack.push({ id: current.id, prev, wasNew: !prev });
+  const rev = { rid: newId(), cardId: current.id, ease: rating, ts: Date.now() };
+  const pending = load(KEY_PENDING, []);
+  pending.push(rev);
+  save(KEY_PENDING, pending);
+  scheduleUpload();
+  undoStack.push({ id: current.id, prev, wasNew: !prev, rid: rev.rid });
   if (undoStack.length > 50) undoStack.shift();
   if (!prev) addNewToday(1);
   state[current.id] = schedule(prev, rating);
@@ -329,6 +378,10 @@ function undo() {
   if (!u) { toast("Nichts zum Rückgängigmachen"); return; }
   if (u.prev) state[u.id] = u.prev; else delete state[u.id];
   if (u.wasNew) addNewToday(-1);
+  const pending = load(KEY_PENDING, []);
+  const i = pending.findIndex((r) => r.rid === u.rid);
+  if (i >= 0) { pending.splice(i, 1); save(KEY_PENDING, pending); }
+  else if (u.rid) toast("War schon an den Mac gesendet – dort bleibt die Bewertung.");
   save(KEY_STATE, state);
   $("settings").close();
   current = null;
@@ -354,7 +407,7 @@ function applyData(fresh) {
   const changed = !data.exportedAt || fresh.exportedAt !== data.exportedAt;
   data = fresh;
   if (!changed) return false;
-  seedFromAnki();
+  reconcile();
   if (settings.deck !== "__all__" && !data.cards.some((c) => deckMatches(c.deck, settings.deck))) {
     settings.deck = "__all__";
   }
@@ -421,6 +474,7 @@ async function unlock(password) {
 }
 
 function refreshView() {
+  if (view === "editor") return;
   if (view === "home") renderHome();
   else if (!showingAnswer) render();
 }
@@ -599,6 +653,37 @@ const pad = (() => {
   return {
     clear() { strokes = []; active = null; activePointer = null; redraw(); },
     setVisible,
+    hasInk() { return strokes.some((s) => s.tool === "pen"); },
+    /* Zeichnung zuschneiden, auf weißem Hintergrund, als PNG (Base64 ohne Präfix) */
+    exportPng() {
+      const ink = strokes.filter((s) => s.tool === "pen");
+      if (!ink.length) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const s of ink) for (const p of s.points) {
+        x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+      }
+      const m = 20; x0 -= m; y0 -= m; x1 += m; y1 += m;
+      const scale = Math.min(2, 1024 / Math.max(1, x1 - x0, y1 - y0));
+      const out = document.createElement("canvas");
+      out.width = Math.round((x1 - x0) * scale);
+      out.height = Math.round((y1 - y0) * scale);
+      const c = out.getContext("2d");
+      c.fillStyle = "#fff"; c.fillRect(0, 0, out.width, out.height);
+      c.setTransform(scale, 0, 0, scale, -x0 * scale, -y0 * scale);
+      for (const s of strokes) {
+        c.save();
+        c.globalCompositeOperation = "source-over";
+        c.strokeStyle = s.tool === "eraser" ? "#fff" : "#111827";
+        c.lineCap = "round"; c.lineJoin = "round";
+        for (let i = 1; i < s.points.length; i++) {
+          const a = s.points[i - 1], b = s.points[i];
+          c.lineWidth = widthFor(s, (a.p + b.p) / 2);
+          c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+        }
+        c.restore();
+      }
+      return out.toDataURL("image/png").split(",")[1];
+    },
   };
 })();
 
@@ -606,6 +691,7 @@ function setDrawMode(on) {
   settings.draw = on;
   save(KEY_SETTINGS, settings);
   pad.setVisible(on && view === "study");
+  updateCheckButton();
 }
 
 /* ---------- Offline: alle (verschlüsselten) Bilder vorab laden ---------- */
@@ -631,12 +717,423 @@ async function precacheMedia() {
 }
 
 function updateOnline() { $("offline").hidden = navigator.onLine; }
-window.addEventListener("online", () => { updateOnline(); loadData(); });
+window.addEventListener("online", () => { updateOnline(); loadData(); scheduleUpload(3000); });
 window.addEventListener("offline", updateOnline);
 updateOnline();
 
 // iOS bitten, den Speicher (Lernstand + Offline-Daten) nicht automatisch zu löschen
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+/* ---------- Lernfortschritt → GitHub → Anki am Mac ----------
+ * Jede Bewertung wird gemerkt, verschlüsselt (wie die Karten) und in inbox/ im
+ * GitHub-Repo abgelegt. Das Skript am Mac trägt sie über AnkiConnect in Anki ein. */
+function newId() {
+  const a = crypto.getRandomValues(new Uint8Array(9));
+  return Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function deviceId() {
+  let id = load(KEY_DEVICE, null);
+  if (!id) {
+    const ua = navigator.userAgent;
+    const kind = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? "iPad"
+      : /iPhone/.test(ua) ? "iPhone" : "Browser";
+    id = kind + "-" + newId().slice(0, 4);
+    save(KEY_DEVICE, id);
+  }
+  return id;
+}
+function defaultRepo() {
+  const m = location.hostname.match(/^([^.]+)\.github\.io$/i);
+  const repo = location.pathname.split("/").filter(Boolean)[0];
+  return m && repo ? `${m[1]}/${repo}` : "";
+}
+function ghConfig() { return Object.assign({ token: "", repo: defaultRepo() }, load(KEY_GH, {})); }
+
+let uploadTimer = null;
+let uploading = false;
+function scheduleUpload(delay = UPLOAD_DELAY) {
+  clearTimeout(uploadTimer);
+  uploadTimer = setTimeout(() => uploadReviews(), delay);
+}
+
+async function uploadReviews(manual = false) {
+  const gh = ghConfig();
+  const pending = load(KEY_PENDING, []);
+  const notesAll = load(KEY_NOTES, []);
+  if (uploading) return;
+  if (!gh.token || !gh.repo) { if (manual) toast("Erst GitHub-Token speichern"); updateSyncStatus(); return; }
+  if (!pending.length && !notesAll.length) { if (manual) toast("Nichts hochzuladen"); updateSyncStatus(); return; }
+  if (!cryptoKey || !navigator.onLine) { if (manual) toast("Offline – wird später hochgeladen"); return; }
+
+  uploading = true;
+  const batch = pending.slice(0, 2000);
+  const noteBatch = notesAll.slice(0, 5);          // Zeichnungen machen Dateien größer → max. 5 pro Upload
+  try {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plain = new TextEncoder().encode(JSON.stringify({ device: deviceId(), reviews: batch, notes: noteBatch }));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, cryptoKey, plain));
+    const envelope = JSON.stringify({ v: 1, iv: b64e(iv), ct: b64eBig(ct) });
+    const path = `inbox/${deviceId()}-${Date.now()}.json`;
+    const res = await fetch(`https://api.github.com/repos/${gh.repo}/contents/${path}`, {
+      method: "PUT",
+      headers: {
+        Authorization: "Bearer " + gh.token,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ message: `Lernfortschritt von ${deviceId()}`, content: btoa(envelope) }),
+    });
+    if (!res.ok) {
+      const hint = res.status === 401 ? "Token ungültig oder abgelaufen"
+        : res.status === 403 || res.status === 404 ? "Token hat keinen Schreibzugriff auf dieses Repo"
+        : "GitHub-Fehler " + res.status;
+      throw new Error(hint);
+    }
+    const noteIds = new Set(noteBatch.map((n) => n.nid));
+    save(KEY_NOTES, load(KEY_NOTES, []).filter((n) => !noteIds.has(n.nid)));
+    const sentIds = new Set(batch.map((r) => r.rid));
+    save(KEY_PENDING, load(KEY_PENDING, []).filter((r) => !sentIds.has(r.rid)));
+    save(KEY_SENT, load(KEY_SENT, []).concat(batch.map(({ rid, cardId, ts }) => ({ rid, cardId, ts }))));
+    save(KEY_LASTUP, { ts: Date.now(), error: null });
+    if (manual) toast(`${batch.length} Bewertungen, ${noteBatch.length} Karten hochgeladen`);
+    if (view === "editor") updateEditorInfo();
+  } catch (e) {
+    save(KEY_LASTUP, Object.assign(load(KEY_LASTUP, {}), { error: e.message }));
+    if (manual) toast("Hochladen fehlgeschlagen: " + e.message);
+  } finally {
+    uploading = false;
+    updateSyncStatus();
+    if ((load(KEY_PENDING, []).length || load(KEY_NOTES, []).length) && !load(KEY_LASTUP, {}).error) scheduleUpload(5000);
+  }
+}
+function b64eBig(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function updateSyncStatus() {
+  const el = $("sync-status");
+  if (!el) return;
+  const gh = ghConfig();
+  const pending = load(KEY_PENDING, []).length;
+  const sent = load(KEY_SENT, []).length;
+  const notesWaiting = load(KEY_NOTES, []).length;
+  const last = load(KEY_LASTUP, {});
+  if (!gh.token) { el.textContent = `Noch nicht eingerichtet. ${pending} Bewertungen warten.`; return; }
+  let t = `Gerät: ${deviceId()} · ${pending} Bewertungen + ${notesWaiting} neue Karten warten auf Upload · ${sent} warten auf den Mac`;
+  if (last.ts) t += ` · zuletzt hochgeladen ${new Date(last.ts).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
+  if (last.error) t += ` · ⚠️ ${last.error}`;
+  el.textContent = t;
+}
+
+/* ---------- Neue Karten (mit Apple-Pencil-Zeichnungen) ----------
+ * Die Karte wartet verschlüsselt in der Upload-Warteschlange; das Skript am Mac legt sie in
+ * Anki an (Notiztyp "Basic"/"Einfach"). Danach kommt sie wie jede andere Karte in die App. */
+function makeSketch(canvas) {
+  const ctx = canvas.getContext("2d");
+  const box = canvas.parentElement;
+  let strokes = [], active = null, activePointer = null, tool = "pen", penSeen = false;
+  const INK = "#111827";
+
+  function resize() {
+    const dpr = window.devicePixelRatio || 1;
+    const r = canvas.getBoundingClientRect();
+    if (!r.width) return;
+    canvas.width = Math.round(r.width * dpr);
+    canvas.height = Math.round(r.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    redraw();
+  }
+  const width = (s, p) => s.tool === "eraser" ? 26 : 1.4 + 4 * p;
+  function seg(c, s, a, b) {
+    c.strokeStyle = s.tool === "eraser" ? "#ffffff" : INK;
+    c.lineCap = "round"; c.lineJoin = "round";
+    c.lineWidth = width(s, (a.p + b.p) / 2);
+    c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
+  }
+  function drawStroke(c, s) {
+    const pts = s.points;
+    if (pts.length === 1) seg(c, s, pts[0], { ...pts[0], x: pts[0].x + 0.1 });
+    for (let i = 1; i < pts.length; i++) seg(c, s, pts[i - 1], pts[i]);
+  }
+  function redraw() {
+    const dpr = window.devicePixelRatio || 1;
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
+    strokes.forEach((s) => drawStroke(ctx, s));
+    box.classList.toggle("has-ink", strokes.length > 0);
+  }
+  function point(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, p: e.pointerType === "pen" ? (e.pressure || 0.5) : 0.5 };
+  }
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "pen") penSeen = true;
+    else if (e.pointerType === "touch" && penSeen) return;      // Handballen ignorieren
+    if (activePointer !== null) return;
+    e.preventDefault();
+    activePointer = e.pointerId;
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    active = { tool, points: [point(e)] };
+    strokes.push(active);
+    box.classList.add("has-ink");
+    drawStroke(ctx, active);
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== activePointer || !active) return;
+    e.preventDefault();
+    const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    for (const ev of (evs.length ? evs : [e])) {
+      const p = point(ev), last = active.points[active.points.length - 1];
+      active.points.push(p);
+      seg(ctx, active, last, p);
+    }
+  });
+  const end = (e) => { if (e.pointerId === activePointer) { activePointer = null; active = null; } };
+  canvas.addEventListener("pointerup", end);
+  canvas.addEventListener("pointercancel", end);
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  window.addEventListener("resize", resize);
+
+  return {
+    resize,
+    setTool(t) { tool = t; },
+    undo() { strokes.pop(); redraw(); },
+    clear() { strokes = []; redraw(); },
+    hasInk() { return strokes.some((s) => s.tool === "pen"); },
+    /* Zeichnung zuschneiden und als PNG (Base64, ohne Präfix) zurückgeben */
+    exportPng() {
+      const ink = strokes.filter((s) => s.tool === "pen");
+      if (!ink.length) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const s of ink) for (const p of s.points) {
+        x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+      }
+      const pad = 16;
+      x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+      const scale = Math.min(2, 1600 / Math.max(1, x1 - x0));
+      const out = document.createElement("canvas");
+      out.width = Math.round((x1 - x0) * scale);
+      out.height = Math.round((y1 - y0) * scale);
+      const c = out.getContext("2d");
+      c.fillStyle = "#fff"; c.fillRect(0, 0, out.width, out.height);
+      c.setTransform(scale, 0, 0, scale, -x0 * scale, -y0 * scale);
+      strokes.forEach((s) => drawStroke(c, s));
+      return out.toDataURL("image/png").split(",")[1];
+    },
+  };
+}
+
+const sketches = { front: makeSketch($("ed-front-pad")), back: makeSketch($("ed-back-pad")) };
+document.querySelectorAll(".draw-tools").forEach((bar) => {
+  const sk = sketches[bar.dataset.pad];
+  bar.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-act]");
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === "pen" || act === "eraser") {
+      sk.setTool(act);
+      bar.querySelectorAll("[data-act=pen],[data-act=eraser]").forEach((x) => x.classList.toggle("active", x === b));
+    } else if (act === "undo") sk.undo();
+    else if (act === "clear") sk.clear();
+  });
+});
+
+function allDeckNames() {
+  const names = new Set();
+  const extra = load(KEY_NOTES, []).map((n) => n.deck).concat(settings.lastDeck ? [settings.lastDeck] : []);
+  for (const d of data.decks.concat(extra)) {
+    const parts = d.split("::");
+    for (let i = 1; i <= parts.length; i++) names.add(parts.slice(0, i).join("::"));
+  }
+  return [...names].sort((a, b) => a.replace(/::/g, "\u0001").localeCompare(b.replace(/::/g, "\u0001"), "de"));
+}
+
+function openEditor() {
+  $("title").textContent = "Neue Karte";
+  const sel = $("ed-deck");
+  sel.innerHTML = "";
+  for (const d of allDeckNames()) {
+    sel.add(new Option("  ".repeat(d.split("::").length - 1) + d.split("::").pop(), d));
+  }
+  sel.add(new Option("＋ Neues Deck …", "__new__"));
+  const preferred = settings.lastDeck || (settings.deck !== "__all__" ? settings.deck : "");
+  sel.value = [...sel.options].some((o) => o.value === preferred) ? preferred : sel.options[0].value;
+  $("ed-newdeck").hidden = sel.value !== "__new__";
+  requestAnimationFrame(() => { sketches.front.resize(); sketches.back.resize(); });
+  updateEditorInfo();
+}
+
+function updateEditorInfo() {
+  const n = load(KEY_NOTES, []).length;
+  $("ed-info").textContent = n
+    ? `${n} neue Karte(n) warten auf den Upload. Sie erscheinen in der App, sobald der Mac sie in Anki angelegt hat.`
+    : "Neue Karten landen in Anki am Mac und kommen nach dem nächsten Sync in die App.";
+}
+
+function saveNote() {
+  let deck = $("ed-deck").value;
+  if (deck === "__new__") deck = $("ed-newdeck").value.trim().replace(/\s*::\s*/g, "::");
+  const front = $("ed-front").value.trim();
+  const back = $("ed-back").value.trim();
+  if (!deck) { toast("Bitte einen Decknamen eingeben"); return; }
+  if (!front && !sketches.front.hasInk()) { toast("Die Vorderseite ist leer"); return; }
+  if (!back && !sketches.back.hasInk()) { toast("Die Rückseite ist leer"); return; }
+
+  const note = {
+    nid: newId(), deck, front, back, ts: Date.now(),
+    frontImg: sketches.front.exportPng(), backImg: sketches.back.exportPng(),
+  };
+  const notes = load(KEY_NOTES, []);
+  notes.push(note);
+  try { localStorage.setItem(KEY_NOTES, JSON.stringify(notes)); }
+  catch { toast("Speicher voll – bitte erst mit Internet hochladen lassen"); return; }
+
+  settings.lastDeck = deck;
+  save(KEY_SETTINGS, settings);
+  $("ed-front").value = ""; $("ed-back").value = ""; $("ed-newdeck").value = "";
+  sketches.front.clear(); sketches.back.clear();
+  if ($("ed-deck").value === "__new__") openEditor();
+  $("editor").scrollTop = 0;
+  updateEditorInfo();
+  toast(ghConfig().token ? "Karte gespeichert ✓" : "Gespeichert – zum Hochladen GitHub-Token in ⚙︎ eintragen");
+  scheduleUpload(5000);
+}
+
+$("ed-deck").addEventListener("change", (e) => { $("ed-newdeck").hidden = e.target.value !== "__new__"; });
+$("ed-save").addEventListener("click", saveNote);
+$("btn-add").addEventListener("click", () => showView("editor"));
+
+/* ---------- KI-Prüfung mit Gemini ----------
+ * Im Zeichenmodus: Zeichnung + Frage + erwartete Antwort an die Gemini-API schicken.
+ * Gemini sagt, ob die handschriftliche Antwort stimmt; die App schlägt eine Bewertung vor. */
+function geminiConfig() { return Object.assign({ key: "", model: GEMINI_DEFAULT_MODEL }, load(KEY_GEMINI, {})); }
+
+function updateCheckButton() {
+  $("btn-check").hidden = !(view === "study" && settings.draw && geminiConfig().key && current && !showingAnswer);
+}
+
+function htmlToText(html) {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+  return (doc.body.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+}
+function answerPart(card) {
+  const parts = card.a.split(/<hr[^>]*id=["']?answer["']?[^>]*>/i);
+  return parts.length > 1 ? parts.slice(1).join("") : card.a;
+}
+async function blobUrlToBase64(url) {
+  const buf = new Uint8Array(await (await fetch(url)).arrayBuffer());
+  return b64eBig(buf);
+}
+
+function showAiResult(res) {
+  const box = $("ai-result");
+  const v = (res.verdict || "").toLowerCase();
+  const cls = v.startsWith("richtig") ? "ok" : v.startsWith("teil") ? "part" : "bad";
+  const icon = cls === "ok" ? "✅ Richtig" : cls === "part" ? "🟡 Fast" : "❌ Nicht ganz";
+  box.className = "ai-result " + cls;
+  box.innerHTML = `<button class="close" aria-label="Schließen">✕</button><b>${icon}</b>` +
+    (res.erkannt ? `<div>Erkannt: <b>${escapeHtml(res.erkannt)}</b></div>` : "") +
+    (res.feedback ? `<div>${escapeHtml(res.feedback)}</div>` : "");
+  box.hidden = false;
+  box.querySelector(".close").addEventListener("click", () => (box.hidden = true));
+  // Antwort aufdecken und passende Bewertung hervorheben (bewerten musst du selbst)
+  showAnswer();
+  const suggest = cls === "ok" ? 3 : cls === "part" ? 2 : 1;
+  document.querySelectorAll("#answer-btns button").forEach((b) =>
+    b.classList.toggle("suggest", Number(b.dataset.r) === suggest));
+}
+
+async function checkWithGemini() {
+  const gm = geminiConfig();
+  if (!current || showingAnswer) return;
+  if (!gm.key) { toast("Erst Gemini-API-Key in ⚙︎ eintragen"); return; }
+  if (!navigator.onLine) { toast("Für die KI-Prüfung brauchst du Internet"); return; }
+  const drawing = pad.exportPng();
+  if (!drawing) { toast("Erst deine Antwort mit dem Pencil zeichnen"); return; }
+
+  const card = current;
+  const question = htmlToText(card.q);
+  const expected = htmlToText(answerPart(card));
+  const parts = [{
+    text:
+      "Du bist ein geduldiger Tutor und prüfst eine handschriftliche Antwort auf eine Karteikarte.\n" +
+      `Frage auf der Karte: «${question || "(nur Bild)"}»\n` +
+      `Erwartete Antwort laut Karte: «${expected || "(siehe Referenzbild)"}»\n\n` +
+      "Bild 1 ist die handschriftliche Antwort des Lernenden" +
+      " (sie kann über den Kartentext geschrieben sein – bewerte nur die Handschrift).\n" +
+      "Aufgabe: Lies, was geschrieben wurde, und beurteile, ob es inhaltlich der erwarteten Antwort entspricht.\n" +
+      "- Japanische Schrift: Prüfe, ob genau das richtige Zeichen geschrieben wurde und ob die Form erkennbar stimmt" +
+      " (typische Verwechslungen: さ/ち, ぬ/め, わ/れ/ね, る/ろ, シ/ツ, ソ/ン). Achte auf Dakuten/Handakuten und kleine Zeichen (ゃゅょっ)." +
+      " Die Strichreihenfolge siehst du im Bild nicht – erwähne sie nur, wenn die Form klar auf einen Fehler hindeutet.\n" +
+      "- Formeln und Rechnungen: mathematisch gleichwertige Schreibweisen zählen als richtig.\n" +
+      "- Sei bei unordentlicher, aber eindeutig richtiger Handschrift nachsichtig.\n" +
+      "verdict: 'richtig', 'teilweise' oder 'falsch'. erkannt: was du gelesen hast. " +
+      "feedback: höchstens zwei kurze Sätze auf Deutsch mit einem konkreten Tipp, falls etwas nicht stimmt.",
+  }, { inlineData: { mimeType: "image/png", data: drawing } }];
+
+  // Referenzbild von der Rückseite mitschicken (z. B. selbst gezeichnete Lösung)
+  const refId = (answerPart(card).match(/data-m="([0-9a-f]+)"/) || [])[1];
+  if (refId) {
+    try {
+      parts.push({ text: "Bild 2 ist das Referenzbild der richtigen Antwort von der Karte." });
+      parts.push({ inlineData: { mimeType: "image/png", data: await blobUrlToBase64(await mediaUrl(refId)) } });
+    } catch { /* ohne Referenzbild weiter */ }
+  }
+
+  const btn = $("btn-check");
+  btn.disabled = true;
+  btn.textContent = "🤖 Prüfe …";
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(gm.model)}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": gm.key },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts }],
+        generationConfig: {
+          temperature: 0,
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: "OBJECT",
+            properties: {
+              verdict: { type: "STRING", enum: ["richtig", "teilweise", "falsch"] },
+              erkannt: { type: "STRING" },
+              feedback: { type: "STRING" },
+            },
+            required: ["verdict", "erkannt", "feedback"],
+          },
+        },
+      }),
+    });
+    if (!res.ok) {
+      let msg = "Gemini-Fehler " + res.status;
+      try { const j = await res.json(); if (j.error && j.error.message) msg += ": " + j.error.message; } catch {}
+      if (res.status === 400 && /api key/i.test(msg)) msg = "API-Key ungültig – in ⚙︎ prüfen";
+      else if (res.status === 403) msg = "API-Key hat keinen Zugriff (in AI Studio prüfen)";
+      else if (res.status === 404) msg = `Modell „${gm.model}“ nicht gefunden – in ⚙︎ ein anderes eintragen`;
+      else if (res.status === 429) msg = "Limit erreicht – kurz warten und nochmal";
+      throw new Error(msg);
+    }
+    const j = await res.json();
+    const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+    if (card !== current) return;                // inzwischen andere Karte
+    showAiResult(JSON.parse(text));
+  } catch (e) {
+    toast(e.message && e.message.length < 160 ? e.message : "KI-Prüfung fehlgeschlagen");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🤖 Prüfen";
+  }
+}
+
+$("btn-check").addEventListener("click", checkWithGemini);
+$("btn-gm-save").addEventListener("click", () => {
+  save(KEY_GEMINI, { key: $("gm-key").value.trim(), model: $("gm-model").value.trim() || GEMINI_DEFAULT_MODEL });
+  toast("Gemini gespeichert");
+  updateCheckButton();
+});
 
 /* ---------- Events ---------- */
 $("lock-form").addEventListener("submit", (e) => {
@@ -659,7 +1156,14 @@ document.querySelectorAll("#answer-btns button").forEach((b) =>
 
 $("btn-settings").addEventListener("click", () => {
   $("new-per-day").value = settings.newPerDay;
+  const gh = ghConfig();
+  $("gh-token").value = gh.token;
+  $("gh-repo").value = gh.repo;
+  const gm = geminiConfig();
+  $("gm-key").value = gm.key;
+  $("gm-model").value = gm.model;
   updateSyncInfo();
+  updateSyncStatus();
   $("settings").showModal();
 });
 $("new-per-day").addEventListener("change", (e) => {
@@ -673,11 +1177,18 @@ $("btn-export").addEventListener("click", exportState);
 $("btn-import").addEventListener("click", () => $("file-import").click());
 $("file-import").addEventListener("change", (e) => { if (e.target.files[0]) importState(e.target.files[0]); e.target.value = ""; });
 $("btn-lock").addEventListener("click", lockDevice);
+$("btn-gh-save").addEventListener("click", () => {
+  save(KEY_GH, { token: $("gh-token").value.trim(), repo: $("gh-repo").value.trim() });
+  save(KEY_LASTUP, Object.assign(load(KEY_LASTUP, {}), { error: null }));
+  toast("Gespeichert");
+  uploadReviews(true);
+});
+$("btn-sync-now").addEventListener("click", () => uploadReviews(true));
 
 // Tastatur (z. B. iPad mit Magic Keyboard): Leertaste = umdrehen/Gut, 1–4 = Bewertung, z = rückgängig, d = Zeichnen, Esc = Übersicht
 document.addEventListener("keydown", (e) => {
   if ($("settings").open || !$("lock").hidden || ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
-  if (view !== "study") return;
+  if (view !== "study") { if (e.key === "Escape" && view === "editor") showView("home"); return; }
   if (e.key === " " || e.key === "Enter") { e.preventDefault(); showingAnswer ? answer(3) : showAnswer(); }
   else if (["1", "2", "3", "4"].includes(e.key) && showingAnswer) answer(Number(e.key));
   else if (e.key === "z") undo();
@@ -688,6 +1199,7 @@ document.addEventListener("keydown", (e) => {
 // Beim Zurückkehren in die App: neue Karten holen und Zähler aktualisieren
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") { loadData(); if (cryptoKey) refreshView(); }
+  else uploadReviews();
 });
 // Lernkarten (1 min / 10 min) tauchen von selbst auf, Zähler bleiben aktuell
 setInterval(() => {
@@ -701,4 +1213,4 @@ if ("serviceWorker" in navigator) {
 }
 
 showView("home");
-loadData();
+loadData().then(() => scheduleUpload(5000));
