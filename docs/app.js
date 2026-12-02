@@ -1075,7 +1075,7 @@ async function blobUrlToBase64(url) {
   return b64eBig(buf);
 }
 
-function showAiResult(res, model) {
+function showAiResult(res, model, skipped = []) {
   const box = $("ai-result");
   const v = (res.verdict || "").toLowerCase();
   const cls = v.startsWith("richtig") ? "ok" : v.startsWith("teil") ? "part" : "bad";
@@ -1084,7 +1084,8 @@ function showAiResult(res, model) {
   box.innerHTML = `<button class="close" aria-label="Schließen">✕</button><b>${icon}</b>` +
     (res.erkannt ? `<div>Erkannt: <b>${escapeHtml(res.erkannt)}</b></div>` : "") +
     (res.feedback ? `<div>${escapeHtml(res.feedback)}</div>` : "") +
-    (model ? `<div class="ai-model">${escapeHtml(model)}</div>` : "");
+    (model ? `<div class="ai-model">${escapeHtml(model)}</div>` : "") +
+    skipped.map((x) => `<div class="ai-model">↪︎ ausgewichen von ${escapeHtml(x)}</div>`).join("");
   box.hidden = false;
   box.querySelector(".close").addEventListener("click", () => (box.hidden = true));
   // Antwort aufdecken und passende Bewertung hervorheben (bewerten musst du selbst)
@@ -1188,10 +1189,17 @@ async function checkWithGemini() {
     // Erst das gewählte Modell; bei Überlastung (503/500/429) oder "gibt's nicht" (404) das nächste
     const models = [gm.model, ...GEMINI_FALLBACKS.filter((m) => m !== gm.model)];
     let res, usedModel = models[0];
+    const skipped = [];
     for (let i = 0; i < models.length; i++) {
       usedModel = models[i];
       res = await tryModel(models[i]);
       if (![404, 429, 500, 503].includes(res.status)) break;
+      // Grund merken, damit man sieht, warum ausgewichen wurde
+      let why = "";
+      try { why = ((await res.clone().json()).error || {}).message || ""; } catch {}
+      const label = res.status === 429 ? "Limit erreicht" : res.status === 404 ? "nicht verfügbar"
+        : res.status === 503 ? "überlastet" : "Serverfehler";
+      skipped.push(`${models[i]}: ${res.status} ${label}${why ? " – " + why.split("\n")[0].slice(0, 160) : ""}`);
       if (i < models.length - 1) btn.textContent = "🤖 Ausweichen …";
     }
     if (!res.ok) {
@@ -1206,7 +1214,7 @@ async function checkWithGemini() {
     const j = await res.json();
     const text = j.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
     if (card !== current) return;                // inzwischen andere Karte
-    showAiResult(JSON.parse(text), usedModel);
+    showAiResult(JSON.parse(text), usedModel, skipped);
   } catch (e) {
     toast(e.message && e.message.length < 160 ? e.message : "KI-Prüfung fehlgeschlagen");
   } finally {
